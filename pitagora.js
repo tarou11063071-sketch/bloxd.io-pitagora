@@ -19,6 +19,7 @@ const CFG = {
     backdrop: true,         // 動きを見やすくする濃色の背景板
     hideDist: 160,          // この距離まで表示する
     soundDist: 70,          // 効果音が届く距離
+    volume: 1,              // 効果音全体の音量 (0 = 無音, 1 = 標準)
 
     // 表示の補正。見た目が下の説明と違うときだけ変更する
     boxPivot: 0,            // 0 = Box の中心が座標 / 0.5 = Box の底面が座標
@@ -101,7 +102,7 @@ function world(x, y, z) {
 
 function sound(name, volume, rate, x, y) {
     const pos = { playerIdOrPos: world(x, y, 0), maxHearDist: CFG.soundDist, refDistance: 14 }
-    const v = Math.max(0, Math.min(1, volume))
+    const v = Math.max(0, Math.min(1, volume * CFG.volume))
     const r = Math.max(0.5, Math.min(4, rate))
     for (const id of players()) call("playSound", id, name, v, r, pos)
 }
@@ -327,7 +328,7 @@ function poseMoving() {
 //  シミュレーション
 // ============================================================================
 function newBall(x, y) {
-    return { x, y, a: 0, vx: 0, vy: 0, w: 0, hitAt: -1 }
+    return { x, y, a: 0, vx: 0, vy: 0, w: 0, hitAt: -1, rolled: 0, rolls: 0 }
 }
 
 function seatOnBeam(b) {
@@ -390,6 +391,18 @@ function hit(b, box, bounce, grip) {
     return -vn
 }
 
+// 転がる音。一定の距離ごとに鳴らすので、玉が速いほど間隔が詰まり、音も高くなる
+function rollSound(b) {
+    const speed = Math.abs(b.w) * R
+    if (speed < 1.2) return
+    b.rolled += speed * STEP
+    if (b.rolled < 0.8) return
+    b.rolled = 0
+    b.rolls++
+    sound("step_wood" + (1 + b.rolls % 6), 0.1 + speed * 0.05, 1 + speed * 0.1, b.x, b.y)
+}
+
+// soundName に null を渡すと無音 (呼び出し側で鳴らす)
 function moveBall(b, boxes, bounce, soundName) {
     b.vy -= G * STEP
     b.x += b.vx * STEP
@@ -407,9 +420,10 @@ function moveBall(b, boxes, bounce, soundName) {
         b.w *= drag
     }
     b.a += b.w * STEP
+    if (strongest > 0 && soundName) rollSound(b)
     if (strongest > 1 && S.t - b.hitAt > 0.09) {
         b.hitAt = S.t
-        sound(soundName, 0.25 + strongest * 0.1, 0.9 + strongest * 0.08, b.x, b.y)
+        if (soundName) sound(soundName, 0.25 + strongest * 0.1, 0.9 + strongest * 0.08, b.x, b.y)
     }
     return which
 }
@@ -480,6 +494,7 @@ function stepSeesaw() {
         b.w = -5
         mark("launch")
         sound("bow", 0.9, 0.8, b.x, b.y)
+        sound("cryptWhoosh", 0.5, 1.8, b.x, b.y)
     }
 }
 
@@ -504,6 +519,7 @@ function stepLift() {
         S.liftDone = true
         mark("liftTop")
         sound("rpgMetalLatch", 0.9, 1, LIFT.x, y)
+        sound("rpgCreak1", 0.8, 1.2, LIFT.x, y)
     }
     const a = LIFT.rest + (LIFT.tilt - LIFT.rest) * ease((t - LIFT.sec - 0.15) / 0.6)
     S.panW = (a - S.panA) / STEP
@@ -514,7 +530,10 @@ function stepHammer() {
     if (!S.triggered) return
     S.latch = Math.min(1, S.latch + STEP / 0.2)
     if (S.t - S.triggeredAt < 0.2) return
-    if (S.log.hammer === undefined) sound("cryptWhoosh", 0.6, 1.4, HAMMER.x, HAMMER.y)
+    if (S.log.hammer === undefined) {
+        sound("rpgMetalLatch", 0.8, 1.5, HAMMER.x, HAMMER.y)     // 留め具が外れる
+        sound("cryptWhoosh", 0.7, 1.1, HAMMER.x, HAMMER.y)
+    }
     mark("hammer")
     // 振り子の運動方程式 (打撃後はゆっくり減衰する)
     S.hamW += (-G / HAMMER.len * Math.sin(S.ham) - (S.struck ? 0.35 : 0) * S.hamW) * STEP
@@ -574,7 +593,12 @@ function stepWorld() {
     if (S.struck) {
         const boxes = [P.landing, P.goalButton]
         for (let i = 0; i < STAIR.n; i++) boxes.push(P["step" + i])
-        const on = moveBall(S.gold, boxes, 0.62, "harp_pling")
+        const on = moveBall(S.gold, boxes, 0.62, null)
+        if (S.gold.hitAt === S.t && on !== P.goalButton && !S.goal) {
+            // 1 段ごとにドレミファソラシと上がり、ゴールのファンファーレの「ド」へつながる
+            const note = SCALE[clamp(Math.round((STAIR.x - S.gold.x) / STAIR.w), 0, 6)]
+            sound("harp_pling", 1, Math.pow(2, note / 12 - 1), S.gold.x, S.gold.y)
+        }
         if (on && on !== P.goalButton) mark("stairs")
         if (on === P.goalButton && !S.goal) reachGoal()
     }
@@ -595,10 +619,12 @@ function reachGoal() {
     S.goal = true
     M.mode = "goal"
     mark("goal")
-    // ド ミ ソ ド -> トランペット -> 歓声 (ミリ秒, 音名, 音量, 速さ)
+    // ド ミ ソ ド -> トランペット -> 歓声 (ミリ秒, 音名, 音量, 速さ)。時刻の早い順に並べる
     S.cues = [
-        [0, "harp_pling", 1, 1], [140, "harp_pling", 1, 1.26], [280, "harp_pling", 1, 1.498],
-        [420, "harp_pling", 1, 2], [620, "trumpetFlare", 1, 1], [900, "crowdCheer", 0.8, 1],
+        [0, "harp_pling", 1, 1], [0, "rpgMetalClick", 1, 1.2], [140, "harp_pling", 1, 1.26],
+        [180, "rpgCloth1", 1, 1], [280, "harp_pling", 1, 1.498], [420, "harp_pling", 1, 2],
+        [620, "trumpetFlare", 1, 1], [900, "crowdCheer", 0.8, 1],
+        [1700, "rpgCloth2", 0.5, 1], [2600, "rpgCloth3", 0.5, 1], [3500, "rpgCloth4", 0.5, 1],   // 旗のはためき
     ]
     for (const id of players()) {
         call("queueMiddleTextUpper", id, "PITAGORA COMPLETE!", CFG.autoResetMs - 1000)
@@ -725,6 +751,7 @@ function cleanLeftovers() {
 
 function beginBuild() {
     if (!M.cleaned) cleanLeftovers()
+    if (M.parts.length) sound("doorClose", 0.8, 1.2, 0, 5)       // リセットの音 (初回の生成では鳴らさない)
     destroyAll()
     defineParts()
     initSim()
@@ -787,6 +814,7 @@ function startRun() {
     mark("start")
     sound("uiClick", 1, 1, M.P.btnStart.x, 1)
     sound("game_start_countdown_final", 0.7, 1, -13, 13)
+    sound("trapdoorOpen", 1, 1.1, -13, 13)                       // ゲートが開く
     say(null, "スタート！", "#7dff9a")
 }
 
