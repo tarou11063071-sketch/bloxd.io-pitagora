@@ -59,7 +59,8 @@ const PAINT = {
 const M = {
     mode: "none",           // none / building / ready / count / run
     parts: [], P: {}, trash: [], trashWait: 0,
-    buildIndex: 0, buildFails: 0, wantBuild: CFG.autoBuild, cleaned: false,
+    job: null, restarts: 0, wantBuild: CFG.autoBuild, cleaned: false,
+    wantRide: [],           // コースができる前に乗ろうとした人。完成したら自動で乗せる
     rot: CFG.rotMode, roll: CFG.roll,
     riders: {},             // プレイヤー ID -> { car, seat, view, saved, rollSent }
     count: 0, ticks: 0,
@@ -216,9 +217,11 @@ function layout() {
 }
 
 // 曲線を DS ごとの点に直す。T.p 位置, T.f 進行方向, T.u 上, T.k 曲がり具合 (1/半径 のベクトル)
-function buildTrack() {
+// (重い計算なので yield で細かく区切り、何 tick かに分けて進める)
+function* buildTrack() {
     const { c, tags } = layout()
     const n = c.length, SUB = 16
+    yield
     const dense = []
     for (let i = 0; i < n; i++) {
         const q = [c[(i + n - 1) % n], c[i], c[(i + 1) % n], c[(i + 2) % n]]
@@ -228,11 +231,13 @@ function buildTrack() {
             const mix = (key) => [0, 1, 2].map((a) => w[0] * q[0][key][a] + w[1] * q[1][key][a] + w[2] * q[2][key][a] + w[3] * q[3][key][a])
             dense.push({ p: mix("p"), u: mix("u"), s: 0 })
         }
+        yield
     }
     let len = 0
     for (let i = 0; i < dense.length; i++) {
         dense[i].s = len
         len += dist(dense[i].p, dense[(i + 1) % dense.length].p)
+        if (i % 100 === 0) yield
     }
     const N = Math.round(len), ds = len / N
     const T = { len, N, ds, p: [], f: [], u: [], k: [], at: {} }
@@ -243,13 +248,18 @@ function buildTrack() {
         const t = (s - a.s) / ((j + 1 < dense.length ? b.s : len) - a.s)
         T.p.push(lerp(a.p, b.p, t))
         T.u.push(lerp(a.u, b.u, t))
+        if (i % 40 === 0) yield
     }
-    for (let i = 0; i < N; i++) T.f.push(unit(sub(T.p[(i + 1) % N], T.p[(i + N - 1) % N])))
+    for (let i = 0; i < N; i++) {
+        T.f.push(unit(sub(T.p[(i + 1) % N], T.p[(i + N - 1) % N])))
+        if (i % 60 === 0) yield
+    }
     for (let i = 0; i < N; i++) {
         const f = T.f[i], u = T.u[i], d = dot(u, f)
         T.u[i] = unit([u[0] - f[0] * d, u[1] - f[1] * d, u[2] - f[2] * d])
         const g = sub(T.f[(i + 2) % N], T.f[(i + N - 2) % N])
         T.k.push([g[0] / 4 / ds, g[1] / 4 / ds, g[2] / 4 / ds])
+        if (i % 30 === 0) yield
     }
     for (const name in tags) T.at[name] = dense[tags[name] * SUB].s
     return T
@@ -372,12 +382,13 @@ function sectionAt(s) {
 const GAUGE = 0.5           // 線路の中心から左右のレールまで
 
 // 曲がりやひねりの強い所ほど細かく、直線は長く分割する
-function railNodes() {
+function* railNodes() {
     const cost = [0]
     for (let i = 0; i < T.N; i++) {
         const j = (i + 1) % T.N
         const twist = Math.acos(clamp(dot(T.u[i], T.u[j]), -1, 1)), bend = Math.hypot(...T.k[i])
         cost.push(cost[i] + T.ds * (0.05 + Math.sqrt(bend)) + twist)
+        if (i % 40 === 0) yield
     }
     const nodes = []
     for (let n = 0, i = 0; n < CFG.segments; n++) {
@@ -388,7 +399,7 @@ function railNodes() {
     return nodes
 }
 
-function defineParts() {
+function* defineParts() {
     M.parts = []
     M.P = {}
     const ground = (h) => -0.02 + h / 2
@@ -413,17 +424,20 @@ function defineParts() {
     addPart("btnGo", 1.8, 1.2, 0.4, COL.orange, { x: b[0] + 1.5, y: ground(1.2), z: -4, prompt: "GO", glow: 0.6 })
 
     // --- レール ---
-    const nodes = railNodes(), ends = nodes.map((s, i) => {
-        const o = frame(s), n = nodes.length
+    const nodes = yield* railNodes(), ends = []
+    for (let i = 0, n = nodes.length; i < n; i++) {
+        const s = nodes[i], o = frame(s)
         // 直線の棒で曲線を結ぶと内側へずれるので、継ぎ目を少し外側へ出してずれを半分にする
         const gap = Math.min((i + 1 < n ? nodes[i + 1] : nodes[0] + T.len) - s, s - (i ? nodes[i - 1] : nodes[n - 1] - T.len))
         const c = move(o.p, along(T.k, s), -gap * gap / 16, o.u, 0)
-        return [move(c, o.r, -GAUGE, o.u, 0), move(c, o.r, GAUGE, o.u, 0)]
-    })
+        ends.push([move(c, o.r, -GAUGE, o.u, 0), move(c, o.r, GAUGE, o.u, 0)])
+        if (i % 6 === 0) yield
+    }
     for (let i = 0; i < nodes.length; i++) {
         const next = ends[(i + 1) % nodes.length], paint = PAINT[sectionAt(nodes[i])][i % 2]
         addRod("railL" + i, ends[i][0], next[0], 0.18, COL[paint], { glow: 0.55 })
         addRod("railR" + i, ends[i][1], next[1], 0.18, COL[paint], { glow: 0.55 })
+        if (i % 3 === 0) yield
     }
     // --- ロケット加速のゲート ---
     const rainbow = [COL.red, COL.orange, COL.yellow, COL.green, COL.cyan]
@@ -452,6 +466,7 @@ function defineParts() {
     for (let i = 0; i < CFG.lamps; i++) {
         const o = frame(T.len * i / CFG.lamps), q = move(o.p, o.u, -0.45, o.r, 0)
         addPart("lamp" + i, 0.4, 0.4, 0.4, COL.white, { x: q[0], y: q[1], z: q[2], block: neon[i % 4], optional: true })
+        if (i % 8 === 0) yield
     }
     // --- 支柱 (真下に別のレールが通る所には立てない) ---
     let count = 0
@@ -459,7 +474,9 @@ function defineParts() {
         const i = Math.floor(s / T.ds), p = T.p[i], h = p[1] - 0.25
         if (h < 5 || T.u[i][1] < 0.75) continue
         let clear = true
+        yield
         for (let j = 0; j < T.N && clear; j++) {
+            if (j % 150 === 149) yield
             const q = T.p[j], away = Math.abs(j - i) * T.ds
             if (Math.min(away, T.len - away) > 4 && q[1] < p[1] && Math.hypot(q[0] - p[0], q[2] - p[2]) < 2.6) clear = false
         }
@@ -584,8 +601,7 @@ function saveState() {
     call("setLobbyDbValue", DB_KEY, JSON.stringify({ o: CFG.origin, ids, riders }))
 }
 
-function cleanLeftovers() {
-    M.cleaned = true
+function* cleanLeftovers() {
     const raw = call("getLobbyDbValue", DB_KEY)
     if (typeof raw !== "string") return
     try {
@@ -596,6 +612,7 @@ function cleanLeftovers() {
             if (p && Math.abs(p[0] - old.o[0]) < 160 && Math.abs(p[1] - old.o[1] - 40) < 60 && Math.abs(p[2] - old.o[2] - 37) < 70) {
                 call("deleteMeshEntity", id)
             }
+            yield
         }
         for (const id in old.riders) if (here.includes(id)) restore(id, old.riders[id], true)
     } catch (e) { /* 壊れた値は捨てる */ }
@@ -621,50 +638,81 @@ function newRun() {
     }
 }
 
-function beginBuild() {
+// コースを作る仕事。yield の所で区切れるので、処理時間の上限に当たらず何 tick かに分けて進む
+function* buildJob() {
     if (!M.cleaned) {
-        cleanLeftovers()
+        yield* cleanLeftovers()
+        M.cleaned = true
         loadSettings()
     }
     destroyAll()
+    M.mode = "building"
+    yield
     if (!T) {
-        T = buildTrack()
-        T.stop = T.at.station + 24
+        const track = yield* buildTrack()
+        track.stop = track.at.station + 24
+        T = track
     }
     newRun()
-    defineParts()
+    yield* defineParts()
     poseTrain()
-    M.buildIndex = 0
-    M.buildFails = 0
-    M.wantBuild = false
-    M.mode = "building"
-    stepBuild()
-}
+    yield
 
-// 処理時間の上限に近づいたら中断し、続きは次の tick で作る
-function stepBuild() {
-    while (M.buildIndex < M.parts.length) {
-        if (call("isNearInterrupt") === true) return
-        const part = M.parts[M.buildIndex]
-        const id = createMesh(part)
-        if (id === null || id === undefined) {
-            if (part.optional) { M.buildIndex++; continue }     // 飾りは作れなくても走れる
-            if (++M.buildFails > 60) {
+    let fails = 0
+    for (let i = 0; i < M.parts.length; i++) {
+        const part = M.parts[i]
+        let id = createMesh(part)
+        while ((id === null || id === undefined) && !part.optional) {   // 飾りは作れなくても走れる
+            if (++fails > 60) {
                 destroyAll()
-                say(null, "メッシュの上限に達したためコースを作れませんでした。他のメッシュを減らして !coaster を実行してください", "#ff6060")
+                M.wantRide = []
+                say(null, "メッシュの上限に達したためコースを作れませんでした。他のメッシュを減らすか、ワールドに入り直してから !coaster を実行してください", "#ff6060")
+                return
             }
-            return
+            yield "wait"                    // 次の tick でもう一度試す
+            id = createMesh(part)
         }
-        part.id = id
-        sendPose(part)
-        if (part.prompt) {
-            call("setTargetedPlayerSettingForEveryone", id, "interactable", true, true)
-            call("setTargetedPlayerSettingForEveryone", id, "interactionPrompt", part.prompt, true)
+        if (id !== null && id !== undefined) {
+            part.id = id
+            sendPose(part)
+            if (part.prompt) {
+                call("setTargetedPlayerSettingForEveryone", id, "interactable", true, true)
+                call("setTargetedPlayerSettingForEveryone", id, "interactionPrompt", part.prompt, true)
+            }
         }
-        M.buildIndex++
+        if (i % 30 === 29) saveState()      // 途中でコードを保存し直されても、作りかけを後で消せる
+        yield
     }
     M.mode = "ready"
     saveState()
+    yield
+    const waiting = M.wantRide.splice(0), here = players()
+    for (const id of waiting) if (here.includes(id)) board(id)
+}
+
+function beginBuild() {
+    M.wantBuild = false
+    M.mode = "building"
+    M.job = buildJob()
+}
+
+function stepBuild() {
+    for (let n = 0; n < 25; n++) {
+        if (n && call("isNearInterrupt") === true) return
+        let step
+        try {
+            step = M.job.next()
+        } catch (e) {                       // 途中で打ち切られた: 最初からやり直す
+            if (++M.restarts > 5) {
+                M.job = null
+                M.mode = "none"
+                say(null, "コースを作れませんでした: " + e, "#ff6060")
+            } else beginBuild()
+            return
+        }
+        if (step.done) { M.job = null; M.restarts = 0; return }
+        if (step.value === "wait") return
+    }
 }
 
 function chunkReady() {
@@ -684,8 +732,9 @@ function board(playerId) {
     if (M.riders[playerId]) { reply(playerId, false); return }
     if (M.mode === "run") { reply(playerId, false); return }
     if (M.mode !== "ready" && M.mode !== "count") {
-        if (M.mode === "none") requestBuild(playerId)
-        reply(playerId, false)
+        if (!M.wantRide.includes(playerId)) M.wantRide.push(playerId)
+        if (!M.job) beginBuild()
+        reply(playerId, true)
         return
     }
     let car = -1, seat = 0
@@ -947,15 +996,6 @@ function finish() {
 // ============================================================================
 //  操作
 // ============================================================================
-function requestBuild(playerId) {
-    if (!chunkReady()) {
-        M.wantBuild = true
-        say(playerId, "コースの場所 (" + CFG.origin.join(", ") + ") がまだ読み込まれていません。近づくと作ります", "#ffd23c")
-        return
-    }
-    beginBuild()
-}
-
 function depart() {
     newRun()
     M.mode = "run"
@@ -1066,7 +1106,7 @@ tick = (ms) => {
         M.ticks++
         retryTrash(dt)
         if (M.wantBuild && players().length && chunkReady()) beginBuild()
-        else if (M.mode === "building") stepBuild()
+        else if (M.job) stepBuild()
 
         // !fix の後の送り直し (1 tick に 60 個ずつ)
         if (M.resend !== null && M.mode !== "building") {
@@ -1112,7 +1152,10 @@ onPlayerChat = (playerId, chatMessage) => {
     else if (text === "!roll") changeRoll(playerId)
     else if (text === "!coaster") {
         if (M.mode === "run" || M.mode === "count") reply(playerId, false)
-        else requestBuild(playerId)
+        else {
+            beginBuild()
+            reply(playerId, true)
+        }
     } else return
     return false                            // コマンドはチャットに流さない
 }
@@ -1124,5 +1167,6 @@ onPlayerLeave = (playerId) => {
 
 onClose = () => {
     M.wantBuild = false
+    M.job = null
     destroyAll()
 }
