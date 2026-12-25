@@ -1,14 +1,15 @@
 // ============================================================================
 //  ジェットコースター (Bloxd.io World Code)
 //
-//  乗り方  : 列車か [RIDE] を右クリック、または !ride。数秒後に自動で発車する (定員 6 人)
-//  コマンド: !ride (乗る)  !go (すぐ発車)  !view (視点の切替)  !exit (降りる)
+//  乗り方  : 列車か緑の箱を右クリック、または !ride。数秒後に自動で発車する (定員 6 人)
+//  コマンド: !ride (乗る)  !go か橙の箱 (すぐ発車)  !view (視点の切替)  !exit (降りる)
 //            !coaster (作り直し)
 //            !fix  (レールがばらばらに見えるとき。向きの計算方法を順に切り替える)
 //            !roll (宙返りで画面の傾きが変なとき。正 -> 逆 -> なし の順に切り替える)
 //
 //  物理    : 列車は 75 ブロックの高さから、重力・空気抵抗・摩擦だけで走る。
 //            外から押すのは 乗り場の送り出し・巻き上げ・ロケット加速・ブレーキ だけ。
+//  文字    : 画面に出すのは発車前の 3, 2, 1 だけ。操作の返事は音で知らせる (作れなかったときだけチャットに理由を出す)
 //  注意    : ワールドのブロックは一切変更しない (すべてメッシュ)。
 // ============================================================================
 
@@ -103,6 +104,12 @@ function sound(name, volume, rate) {
         if (M.riders[id]) call("playSound", id, name, v, r)
         else call("playSound", id, name, v, r, pos)
     }
+}
+
+// 操作の返事。押した本人にだけ聞こえる
+function reply(playerId, ok) {
+    if (ok) call("playSound", playerId, "uiClick", 0.8, 1.2)
+    else call("playSound", playerId, "rpgMetalPot1", 0.6, 0.6)
 }
 
 function banner(text, ms) {
@@ -402,8 +409,8 @@ function defineParts() {
     }
     // --- 操作ボタン ---
     const b = T.p[Math.floor(T.stop / T.ds)]
-    addPart("btnRide", 1.8, 1.2, 0.4, COL.green, { x: b[0] - 1.5, y: ground(1.2), z: -4, name: "[RIDE]", prompt: "RIDE", glow: 0.6 })
-    addPart("btnGo", 1.8, 1.2, 0.4, COL.orange, { x: b[0] + 1.5, y: ground(1.2), z: -4, name: "[GO]", prompt: "GO", glow: 0.6 })
+    addPart("btnRide", 1.8, 1.2, 0.4, COL.green, { x: b[0] - 1.5, y: ground(1.2), z: -4, prompt: "RIDE", glow: 0.6 })
+    addPart("btnGo", 1.8, 1.2, 0.4, COL.orange, { x: b[0] + 1.5, y: ground(1.2), z: -4, prompt: "GO", glow: 0.6 })
 
     // --- レール ---
     const nodes = railNodes(), ends = nodes.map((s, i) => {
@@ -608,7 +615,8 @@ function loadSettings() {
 function newRun() {
     R = {
         s: T.stop, v: 0, hold: 0, power: "", done: false, acc: 0, t: 0, doneMs: 0,
-        g: 1, topV: 0, topG: 1, section: "station", clank: 0, windMs: 0, gate: 0, screamed: false,
+        g: 1, section: "station", clank: 0, windMs: 0, gate: 0, screamed: false,
+        beatMs: 0, railMs: 0, joint: 0, tunnels: null,
         chase: [1, 0, 0], roll: [0, 0, 0], rollLog: [],
     }
 }
@@ -669,15 +677,15 @@ function chunkReady() {
 // 乗車中だけ変える設定。降りるときに元の値へ戻す
 const RIDE_OPTIONS = {
     gravityMultiplier: 0, speedMultiplier: 0, jumpAmount: 0, canCrouch: false, invincible: true,
-    movementBasedFovScale: 0, cameraRoll: 0, cameraRollTransitionMs: 60, RightInfoText: "",
+    movementBasedFovScale: 0, cameraRoll: 0, cameraRollTransitionMs: 60,
 }
 
 function board(playerId) {
-    if (M.riders[playerId]) { say(playerId, "乗車中です。!view で視点の切替、!exit で降ります", "#ffd23c"); return }
-    if (M.mode === "run") { say(playerId, "いま走行中です。列車が戻るまでお待ちください", "#ffd23c"); return }
+    if (M.riders[playerId]) { reply(playerId, false); return }
+    if (M.mode === "run") { reply(playerId, false); return }
     if (M.mode !== "ready" && M.mode !== "count") {
         if (M.mode === "none") requestBuild(playerId)
-        say(playerId, "コースを準備しています。できあがったら、もう一度 !ride を実行してください", "#ffd23c")
+        reply(playerId, false)
         return
     }
     let car = -1, seat = 0
@@ -685,7 +693,7 @@ function board(playerId) {
         const c = Math.floor(n / SEATS), k = n % SEATS
         if (!riderIds().some((id) => M.riders[id].car === c && M.riders[id].seat === k)) { car = c; seat = k }
     }
-    if (car < 0) { say(playerId, "満員です。次の列車をお待ちください", "#ffd23c"); return }
+    if (car < 0) { reply(playerId, false); return }
 
     const saved = { pos: call("getPosition", playerId) || null, opts: {} }
     const options = { ...RIDE_OPTIONS }
@@ -703,18 +711,17 @@ function board(playerId) {
     seatRider(playerId)
     saveState()
     sound("seatbeltClick", 1, 1)
-    say(playerId, (car + 1) + " 両目に乗りました。!view 視点の切替 / !go すぐ発車 / !exit 降りる", "#7dff9a")
     if (M.mode === "ready") {
         M.mode = "count"
         M.count = CFG.waitSec
-        say(null, "まもなく発車します。乗る人は列車を右クリック、または !ride (残り " + (CARS * SEATS - 1) + " 席)", "#7dff9a")
+        sound("doorbell", 0.8, 1)
     }
 }
 
 // 乗る前の設定と場所へ戻す
 function restore(playerId, saved, goBack) {
     call("setClientOption", playerId, "gameCamera", { mode: "default", blendInMs: 400 })
-    for (const key in RIDE_OPTIONS) {
+    for (const key in { ...RIDE_OPTIONS, ...saved.opts }) {
         if (key in saved.opts) call("setClientOption", playerId, key, saved.opts[key])
         else call("setClientOptionToDefault", playerId, key)
     }
@@ -735,9 +742,9 @@ function leave(playerId, tell) {
     delete M.riders[playerId]
     restore(playerId, rider.saved, true)
     for (const part of M.parts) {
-        if (part.prompt === "RIDE" && part.id !== null) call("setOtherEntitySetting", playerId, part.id, "interactable", true)
+        if (part.prompt && part.id !== null) call("setOtherEntitySetting", playerId, part.id, "interactable", true)
     }
-    if (tell) say(playerId, "降りました", "#ffffff")
+    if (tell) call("playSound", playerId, "seatbeltClick", 1, 0.8)
     if (M.mode === "count" && !riderIds().length) M.mode = "ready"
     if (M.mode !== "none") saveState()
 }
@@ -786,12 +793,12 @@ function setFov(fov) {
 
 function nextView(playerId) {
     const rider = M.riders[playerId]
-    if (!rider) { say(playerId, "視点の切替は乗車中に使えます", "#ffd23c"); return }
-    const views = ["car", "chase", "free"], label = { car: "車載カメラ", chase: "列車を追うカメラ", free: "自分のカメラ" }
+    if (!rider) { reply(playerId, false); return }
+    const views = ["car", "chase", "free"]      // 車載 / 列車を追う / 自分のカメラ
     rider.view = views[(views.indexOf(rider.view) + 1) % 3]
     rider.viewWait = 0
     setView(playerId, 400)
-    say(playerId, "視点: " + label[rider.view], "#ffffff")
+    reply(playerId, true)
 }
 
 // 画面の傾き。列車の表示の遅れに合わせて、少し前の値を送る
@@ -824,31 +831,54 @@ const FIREWORKS = ["red", "orange", "yellow", "green", "blue", "purple"]
 
 function enterSection(name) {
     if (name === "lift") {
-        banner("巻き上げ開始", 1500)
-        sound("rpgMetalLatch", 1, 0.8)
+        sound("rpgMetalLatch", 1, 0.8)                          // 巻き上げの鎖がかかる
+        sound("reel", 0.8, 0.7)
     } else if (name === "crest") {
         sound("suspenseRiser", 1, 1)
     } else if (name === "drop") {
         setFov(CFG.fovFast)
-        banner("落下！", 900)
+        sound("rpgMetalLatch", 1, 1.3)                          // 止め金が外れる
         sound("cryptWhoosh", 1, 0.7)
-        sound("crowdCheer", 0.7, 1.15)
+        sound("bigDrumSwish1", 1, 0.8)
+        sound("crowdCheer", 0.8, 1.15)
         shake(0.6, 900)
     } else if (name === "loop") {
-        shake(0.4, 700)
         sound("cryptWhoosh", 1, 0.8)
+        sound("bigDrumSwish2", 1, 0.9)
+        shake(0.4, 700)
+    } else if (name === "hill") {
+        sound("crowdCheer", 0.6, 1.3)
+    } else if (name === "turn") {
+        sound("tyreScreech", 0.45, 0.7)
+        sound("bigDrumSwish3", 0.9, 1)
     } else if (name === "launch") {
-        banner("ロケット加速", 1100)
         sound("rocketEngineLoop", 1, 1.2)
         sound("cannonFire1", 0.8, 1)
         shake(0.9, 1500)
     } else if (name === "roll") {
         sound("cryptWhoosh", 1, 1.1)
+        sound("crowdCheer", 0.7, 1.2)
+    } else if (name === "helix") {
+        sound("bigDrumSwish1", 0.9, 1.1)
+    } else if (name === "hops") {
+        sound("laugh1", 0.6, 1.2)
     } else if (name === "brake") {
         setFov(CFG.fov)
-        sound("tyreScreech", 0.7, 0.8)
+        sound("tyreScreech", 0.8, 0.8)
+        sound("catHiss1", 0.35, 0.5)                            // 空気ブレーキ
         shake(0.35, 700)
+    } else if (name === "home") {
+        sound("reel", 0.6, 0.6)
     }
+}
+
+// トンネルの出入口を通る距離 (区間の中で x が下回る最初の点)
+function tunnelGates() {
+    const cross = (from, to, x) => {
+        for (let s = T.at[from]; s < T.at[to]; s += T.ds) if (along(T.p, s)[0] < x) return s
+        return Infinity
+    }
+    return [cross("drop", "loop", 60), cross("drop", "loop", 45), cross("hops", "brake", 22), cross("hops", "brake", -4)]
 }
 
 function effects(ms) {
@@ -857,14 +887,27 @@ function effects(ms) {
         R.section = name
         enterSection(name)
     }
-    if (R.power === "hold" && !R.screamed) {
+    if (R.power === "hold") {                                   // 崖っぷち: 止め金と心臓の音
+        R.beatMs -= ms
+        if (!R.screamed) sound("rpgMetalClick", 1, 0.6)
         R.screamed = true
-        sound("rpgMetalClick", 1, 0.6)
-        banner("つかまって！", 1500)
+        if (R.beatMs <= 0) {
+            R.beatMs = 450
+            sound("lowDrum1", 1, 0.7)
+        }
     }
-    if (R.power === "chain" && R.s - R.clank > 2.2) {           // 巻き上げの歯車の音
-        R.clank = R.s
-        sound("rpgMetalClick", 0.55, 0.75)
+    if (R.power === "chain") {                                  // 巻き上げの歯車の音
+        if (R.s - R.clank > 2.2) {
+            R.clank = R.s
+            sound("rpgMetalClick", 0.55, 0.75)
+        }
+    } else if (R.v > 2) {                                       // レールの継ぎ目を車輪が踏む音。速いほど細かく高い
+        R.railMs += ms
+        if (R.s - R.clank > 7 && R.railMs >= 150) {
+            R.clank = R.s
+            R.railMs = 0
+            sound("lowDrum" + (2 + R.joint++ % 2), 0.12 + 0.3 * R.v / 40, 0.8 + R.v / 45)
+        }
     }
     // 風の音と揺れは速さの 2 乗で強くなる
     const wind = (R.v / 38) ** 2
@@ -873,6 +916,13 @@ function effects(ms) {
         R.windMs = 0
         if (R.v > 11) sound("cryptWhoosh", 0.12 + 0.55 * wind, 0.8 + R.v / 45)
         shake(0.10 * wind + 0.035 * Math.max(0, R.g - 1.5), 380)
+    }
+    // トンネルに突っ込む音 (低い) と、抜ける音 (高い)
+    if (!R.tunnels) R.tunnels = tunnelGates()
+    while (R.tunnels.length && R.s >= R.tunnels[0]) {
+        const entering = R.tunnels.length % 2 === 0
+        R.tunnels.shift()
+        sound(entering ? "hauntedHorrorImpact" : "drumSwish1", entering ? 0.8 : 0.9, entering ? 1 : 1.3)
     }
     // 加速のゲートをくぐるたびに音が上がり、花火が散る
     if (R.gate < 5 && R.s >= T.at.launch + 6 + R.gate * 15) {
@@ -883,21 +933,15 @@ function effects(ms) {
     }
 }
 
-function showMeter() {
-    const y = along(T.p, R.s)[1]
-    const text = "速さ " + Math.round(R.v * 3.6) + " km/h\n高さ " + Math.round(y) + " m\n重力 " + R.g.toFixed(1) + " G"
-    for (const id of riderIds()) call("setClientOption", id, "RightInfoText", text)
-}
-
 function finish() {
-    banner("おかえりなさい", 2500)
+    sound("doorbell", 0.9, 1)
     sound("crowdCheer", 1, 1)
     sound("trumpetFlare", 0.9, 1)
     const p = along(T.p, R.s)
-    for (const color of FIREWORKS) {
+    FIREWORKS.forEach((color, i) => {
         sparks([p[0] + (Math.random() - 0.5) * 16, p[1] + 5 + Math.random() * 6, p[2] + 6 + Math.random() * 5], color + "FirecrackerLarge")
-    }
-    say(null, "走行終了。最高速度 " + Math.round(R.topV * 3.6) + " km/h / 最大 " + R.topG.toFixed(1) + " G / " + Math.round(R.t) + " 秒", "#ffd23c")
+        if (i < 4) sound("firecracker" + (i + 1), 0.7, 0.8 + i * 0.15)
+    })
 }
 
 // ============================================================================
@@ -915,17 +959,20 @@ function requestBuild(playerId) {
 function depart() {
     newRun()
     M.mode = "run"
-    banner("発車", 1200)
+    for (const id of riderIds()) {                      // 走行中は「押す」の案内を出さない
+        if (M.P.btnGo && M.P.btnGo.id !== null) call("setOtherEntitySetting", id, M.P.btnGo.id, "interactable", false)
+    }
+    sound("rpgMetalLatch", 1, 1)
     sound("game_start_countdown_final", 1, 1)
     sound("whistle", 0.8, 1)
 }
 
 function requestGo(playerId) {
     if (M.mode === "count") {
-        if (!M.riders[playerId]) say(playerId, "発車を早められるのは乗っている人だけです", "#ffd23c")
+        if (!M.riders[playerId]) reply(playerId, false)
         else if (M.count > 3.05) M.count = 3.05
     } else if (M.mode === "run") {
-        say(playerId, "いま走行中です", "#ffd23c")
+        reply(playerId, false)
     } else {
         board(playerId)
         if (M.riders[playerId] && M.count > 3.05) M.count = 3.05
@@ -956,13 +1003,13 @@ function changeRotation(playerId) {
     }
     M.resend = 0
     saveSettings()
-    say(playerId, "レールの向きの計算方法を " + (M.rot + 1) + " / 4 に変えました。まだばらばらなら、もう一度 !fix", "#ffd23c")
+    reply(playerId, true)
 }
 
 function changeRoll(playerId) {
     M.roll = M.roll === 1 ? -1 : M.roll === -1 ? 0 : 1
     saveSettings()
-    say(playerId, "画面の傾き: " + (M.roll === 1 ? "正" : M.roll === -1 ? "逆" : "なし"), "#ffd23c")
+    reply(playerId, true)
 }
 
 function sendTrain() {
@@ -993,14 +1040,11 @@ function runTick(ms) {
         return
     }
     R.g = R.done ? 1 : feelG()
-    R.topV = Math.max(R.topV, R.v)
-    R.topG = Math.max(R.topG, R.g)
     sendTrain()
     sendRoll()
     carryRiders(ms)
     if (!R.done) {
         effects(ms)
-        if (M.ticks % 5 === 0) showMeter()
         return
     }
     if (!R.doneMs) finish()
@@ -1067,14 +1111,10 @@ onPlayerChat = (playerId, chatMessage) => {
     else if (text === "!fix") changeRotation(playerId)
     else if (text === "!roll") changeRoll(playerId)
     else if (text === "!coaster") {
-        if (M.mode === "run" || M.mode === "count") say(playerId, "人が乗っている間は作り直せません。!exit で降りてから実行してください", "#ffd23c")
+        if (M.mode === "run" || M.mode === "count") reply(playerId, false)
         else requestBuild(playerId)
     } else return
     return false                            // コマンドはチャットに流さない
-}
-
-onPlayerJoin = (playerId) => {
-    say(playerId, "ジェットコースター: 列車を右クリック、または !ride で乗車 / !view 視点の切替 / !exit 降りる")
 }
 
 onPlayerLeave = (playerId) => {
