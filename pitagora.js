@@ -6,7 +6,8 @@
 //
 //  座標系 : すべて CFG.origin からの相対座標。x=右, y=上, z=奥 (手前が -z)。
 //           装置は z=0 の縦の面に組んであり、回転はすべて z 軸まわり。
-//  物理   : 1/120 秒の固定刻み。スローモーションは 1 tick あたりの刻み数を
+//  物理   : 質量・慣性モーメント・摩擦・反発を持つ剛体の 2D シミュレーション。
+//           1/120 秒の固定刻み。スローモーションは 1 tick あたりの刻み数を
 //           減らすだけなので、何度再生しても同じ軌道になる。
 // ============================================================================
 
@@ -33,14 +34,18 @@ const R = 0.28              // 玉の半径
 const DEG = Math.PI / 180
 
 // ---------------------------------------------------------------- 配置の定数
-const DOMINO = { n: 12, x0: -3.9, gap: 0.75, w: 0.15, h: 1.4, end: 78 * DEG }
+const DOMINO = { n: 12, x0: -3.9, gap: 0.75, w: 0.15, h: 1.4, mass: 1 }
 const TABLE_Y = 3.5         // ドミノ台の上面
-const SEESAW = { x: 6.35, y: 3.867, thick: 0.16, left: 1.15, right: 2.5, seat: 2.2, from: -24 * DEG, to: 16 * DEG }
+// への字のシーソー。角度は右腕の向きで、左腕はそこから bend だけ起きている (ドミノにほぼ真上から叩かれる角度)
+const SEESAW = { x: 6.5, y: 3.65, thick: 0.16, left: 1.15, right: 2.5, seat: 2.2, bend: 20 * DEG, from: -36 * DEG, to: -20 * DEG }
 const LIFT = { x: 11.6, low: 3.6, high: 10.2, w: 1.7, rest: -4 * DEG, tilt: 14 * DEG, sec: 3 }
 const HAMMER = { x: 3.4, y: 14.2, len: 3.9, headW: 1.1, headH: 0.5, hold: 68 * DEG }
 const GOLD_X = HAMMER.x - HAMMER.headW / 2 - R - 0.02
 const GOLD_Y = HAMMER.y - HAMMER.len
-const STAIR = { n: 6, x: -0.4, y: 8.5, w: 0.8, drop: 0.4 }
+const KICKER = { x: GOLD_X - 0.35, len: 1.6, rise: 0.26 }
+const STAIR = { n: 6, x: 0, y: 8.5, w: 0.8, drop: 0.4 }
+// 質量 (ドミノ 1 枚 = 1)
+const MASS = { red: 1.2, blue: 0.055, gold: 4.5, beam: 0.1, cup: 0.01, arm: 0.3, head: 2 }
 const FLAG = { x: -5.55, y: 5.55, len: 3.4, down: -63 * DEG }  // ゴール前は階段の裏に寝かせておく
 
 const COL = {
@@ -191,10 +196,12 @@ function defineParts() {
     add("wallA", -6.75, 11.2, 0, 0.2, 2.4, 0.6, COL.wall, { glow: 0.45 })
     addRail("rampB", -13.1, 7.8, -6.85, 9.2)
     add("wallB", -14.2, 7.6, 0, 0.2, 2.4, 0.6, COL.wall, { glow: 0.45 })
-    addRail("rampC", -14.1, 5.7, -6.9, 3.75)
+    addRail("rampC", -14.1, 6.2, -4.75, 4.35)
 
     // --- 3. ドミノ ---
-    add("table", -1.13, TABLE_Y - 0.1, 0, 11.16, 0.2, 1, COL.rail, { glow: 0.45 })
+    add("table", -0.95, TABLE_Y - 0.1, 0, 11.1, 0.2, 1, COL.rail, { glow: 0.45 })
+    add("tableStop", -6.4, TABLE_Y + 0.25, 0, 0.2, 0.5, 0.6, COL.wall, { glow: 0.45 })
+    add("toe", DOMINO.x0 + (DOMINO.n - 1) * DOMINO.gap + DOMINO.w / 2 + 0.04, TABLE_Y + 0.025, 0, 0.06, 0.05, 0.9, COL.frame)   // 最後のドミノの足止め
     add("tableLeg1", -4.8, 1.65, 0, 0.35, 3.3, 0.8, COL.frame)
     add("tableLeg2", 3.2, 1.65, 0, 0.35, 3.3, 0.8, COL.frame)
     for (let i = 0; i < DOMINO.n; i++) {
@@ -206,7 +213,8 @@ function defineParts() {
     const ss = SEESAW
     add("seesawPost", ss.x, 1.6, 0, 0.4, 3.2, 0.7, COL.frame)
     add("seesawPivot", ss.x, ss.y - 0.42, 0, 0.48, 0.48, 0.7, COL.gold, { a: Math.PI / 4 })
-    add("beam", 0, 0, 0, ss.left + ss.right, ss.thick, 0.7, COL.rail)
+    add("beamL", 0, 0, 0, ss.left, ss.thick, 0.7, COL.rail)
+    add("beam", 0, 0, 0, ss.right, ss.thick, 0.7, COL.rail)
     add("cupL", 0, 0, 0, 0.08, 0.26, 0.7, COL.lip)
     add("cupR", 0, 0, 0, 0.08, 0.2, 0.7, COL.lip)
 
@@ -228,7 +236,9 @@ function defineParts() {
     add("hammerArm", 0, 0, 0, 0.16, HAMMER.len, 0.16, COL.lip)
     add("hammerHead", 0, 0, 0, HAMMER.headW, HAMMER.headH, 0.8, [200, 70, 230], { glow: 0.5 })
     add("latch", 0, 0, 0, 0.9, 0.16, 0.5, COL.stop, { glow: 0.5 })
-    add("tee", GOLD_X, GOLD_Y - R - 0.26, 0, 0.5, 0.5, 0.5, COL.wall)
+    // 金の玉の台。平らな所で待ち、打たれると短い上り坂で減速して階段へ飛び出す
+    addRail("tee", KICKER.x, GOLD_Y - R, GOLD_X + 0.3, GOLD_Y - R)
+    addRail("kicker", KICKER.x - KICKER.len, GOLD_Y - R + KICKER.rise, KICKER.x, GOLD_Y - R)
 
     // --- 7. 階段とゴール ---
     for (let i = 0; i < STAIR.n; i++) {
@@ -239,7 +249,7 @@ function defineParts() {
     const lastX = STAIR.x - STAIR.n * STAIR.w + STAIR.w / 2
     const lastY = STAIR.y - STAIR.n * STAIR.drop
     add("landing", lastX - 0.55, lastY - 0.1, 0, 1.3, 0.2, 0.7, COL.rail, { glow: 0.45, a: 4 * DEG })
-    add("goalBox", lastX - 1.35, lastY + 0.4, 0, 0.3, 1.3, 0.8, COL.frame)
+    add("goalBox", lastX - 1.35, lastY + 0.75, 0, 0.3, 2, 0.8, COL.frame)
     add("goalButton", lastX - 1.1, lastY + 0.42, 0, 0.24, 0.8, 0.6, COL.green, { glow: 0.8 })
     add("flagBase", FLAG.x, FLAG.y, 0.62, 0.4, 0.4, 0.4, COL.frame)
     add("flagPole", 0, 0, 0.62, 0.12, FLAG.len, 0.12, COL.rail)
@@ -277,36 +287,10 @@ function setBall(key, b) {
 }
 
 function poseMoving() {
-    const P = M.P, ss = SEESAW
-
+    const P = M.P
     P.gate.y = 13.1 + 0.95 * ease(S.gate)
-
-    for (let i = 0; i < DOMINO.n; i++) {
-        // 右下の角を軸に右へ倒れる
-        const pivotX = DOMINO.x0 + i * DOMINO.gap + DOMINO.w / 2
-        placeOn(P["dom" + i], pivotX, TABLE_Y, -S.dom[i].a, -DOMINO.w / 2, DOMINO.h / 2)
-    }
-
-    placeOn(P.beam, ss.x, ss.y, S.beam, (ss.right - ss.left) / 2, 0)
-    placeOn(P.cupL, ss.x, ss.y, S.beam, ss.seat - R - 0.05, 0.2)
-    placeOn(P.cupR, ss.x, ss.y, S.beam, ss.seat + R + 0.02, 0.17)
-
-    placeOn(P.pan, LIFT.x, S.panY, S.panA, 0, 0)
-    placeOn(P.panWall, LIFT.x, S.panY, S.panA, LIFT.w / 2, 0.4)
-    for (const part of [P.pan, P.panWall]) {
-        part.cx = LIFT.x
-        part.cy = S.panY
-        part.vy = S.panV
-        part.va = S.panW
-    }
-
-    const pressed = S.triggered ? 0.07 : 0
-    P.trigger.y = 9.63 - pressed
-
-    placeOn(P.hammerArm, HAMMER.x, HAMMER.y, S.ham, 0, -HAMMER.len / 2)
-    placeOn(P.hammerHead, HAMMER.x, HAMMER.y, S.ham, 0, -HAMMER.len)
+    P.trigger.y = 9.63 - (S.triggered ? 0.07 : 0)
     placeOn(P.latch, HAMMER.x, HAMMER.y, HAMMER.hold, 0.62 * ease(S.latch) - 0.1, -HAMMER.len - HAMMER.headH / 2 - 0.1)
-
     P.goalButton.x = S.goalX - 0.12 * ease(S.goalPress)
 
     placeOn(P.flagPole, FLAG.x, FLAG.y, S.flag, 0, FLAG.len / 2)
@@ -318,77 +302,344 @@ function poseMoving() {
     const open = ease((S.flagT - 0.15) / 0.35)      // たたんだ布が開く割合
     placeOn(P.flag1, ax, ay, w1, 0.46 * open, 0)
     placeOn(P.flag2, ax + 0.86 * open * Math.cos(w1), ay + 0.86 * open * Math.sin(w1), w2, 0.42 * open, 0)
+}
 
-    setBall("red", S.red)
-    setBall("blue", S.blue)
-    setBall("gold", S.gold)
+// ============================================================================
+//  剛体物理 (2D)
+//
+//  動く物はすべて質量と慣性モーメントを持つ剛体で、力は接触点の力積だけで伝わる。
+//  速度を直接書き換える演出は無い。外から動かすのはモーター扱いのゲートとリフトだけ。
+// ============================================================================
+function newBody(name, x, y, mass, inertia, opt) {
+    const b = {
+        name, x, y, a: 0, vx: 0, vy: 0, w: 0,
+        im: mass > 0 ? 1 / mass : 0, ii: inertia > 0 ? 1 / inertia : 0,
+        mass, r: 0,
+        boxes: [],                      // この剛体に固定された箱 { part, lx, ly, la }
+        awake: false, quiet: 0,         // 静止している物は起こされるまで計算しない
+        hinge: false, tx: 0, ty: 0,     // hinge: (x, y) を軸に回る。tx, ty = 質量 x 重心までの距離
+        min: -Infinity, max: Infinity,
+        hit: 0, hitPart: null, hitAt: -1, rolled: 0, rolls: 0, touching: false,
+    }
+    return Object.assign(b, opt)
+}
+
+function ballBody(name, x, y, mass) {
+    return newBody(name, x, y, mass, 0.4 * mass * R * R, { r: R })
+}
+
+// 軸で回る剛体。pieces = [パーツ, 質量, 局所 x, 局所 y, 局所の角度 (省略時 0)]
+function hingeBody(name, x, y, angle, pieces, opt) {
+    let inertia = 0, mass = 0, tx = 0, ty = 0
+    const boxes = []
+    for (const [part, m, lx, ly, la] of pieces) {
+        inertia += m * ((part.w * part.w + part.h * part.h) / 12 + lx * lx + ly * ly)
+        mass += m
+        tx += m * lx
+        ty += m * ly
+        boxes.push({ part, lx, ly, la: la || 0 })
+    }
+    const b = newBody(name, x, y, mass, inertia, { hinge: true, a: angle, tx, ty, boxes })
+    b.im = 0
+    return Object.assign(b, opt)
+}
+
+function sync(b) {
+    if (b.r) setBall(b.name, b)
+    for (const s of b.boxes) placeOn(s.part, b.x, b.y, b.a, s.lx, s.ly, s.la)
+}
+
+// 箱と玉の接触。法線は箱から玉へ向く
+function touchBall(box, ball, out) {
+    const c = Math.cos(box.a), s = Math.sin(box.a)
+    const dx = ball.x - box.x, dy = ball.y - box.y
+    const lx = dx * c + dy * s, ly = -dx * s + dy * c
+    const ex = lx - clamp(lx, -box.w / 2, box.w / 2)
+    const ey = ly - clamp(ly, -box.h / 2, box.h / 2)
+    const dist = Math.hypot(ex, ey)
+    if (dist >= R || dist < 1e-9) return
+    const nx = (ex * c - ey * s) / dist, ny = (ex * s + ey * c) / dist
+    out.push(nx, ny, ball.x - nx * dist, ball.y - ny * dist, R - dist)
+}
+
+// 箱どうしの接触 (分離軸で最も浅い面を選び、相手の辺を切り取って最大 2 点)。法線は A から B へ向く
+function touchBox(A, B, out) {
+    const ca = Math.cos(A.a), sa = Math.sin(A.a), cb = Math.cos(B.a), sb = Math.sin(B.a)
+    const dx = B.x - A.x, dy = B.y - A.y
+    const c = Math.abs(ca * cb + sa * sb), s = Math.abs(ca * sb - sa * cb)
+    const ah = A.w / 2, av = A.h / 2, bh = B.w / 2, bv = B.h / 2
+    const d = [dx * ca + dy * sa, -dx * sa + dy * ca, -(dx * cb + dy * sb), -(-dx * sb + dy * cb)]
+    const gap = [
+        Math.abs(d[0]) - ah - (bh * c + bv * s), Math.abs(d[1]) - av - (bh * s + bv * c),
+        Math.abs(d[2]) - bh - (ah * c + av * s), Math.abs(d[3]) - bv - (ah * s + av * c),
+    ]
+    let k = 0
+    for (let i = 0; i < 4; i++) {
+        if (gap[i] > 0) return
+        if (gap[i] > gap[k] + 0.002) k = i
+    }
+    // 基準の箱 P の面と、相手の箱 Q の辺
+    const flip = k > 1, P = flip ? B : A, Q = flip ? A : B
+    const pc = flip ? cb : ca, ps = flip ? sb : sa, qc = flip ? ca : cb, qs = flip ? sa : sb
+    const sign = d[k] < 0 ? -1 : 1, onX = k % 2 === 0
+    const nx = (onX ? pc : -ps) * sign, ny = (onX ? ps : pc) * sign
+    const reach = onX ? P.w / 2 : P.h / 2, side = onX ? P.h / 2 : P.w / 2
+    const qx = nx * qc + ny * qs, qy = -nx * qs + ny * qc
+    const hw = Q.w / 2, hh = Q.h / 2
+    const ends = Math.abs(qx) > Math.abs(qy)
+        ? [[qx > 0 ? -hw : hw, -hh], [qx > 0 ? -hw : hw, hh]]
+        : [[-hw, qy > 0 ? -hh : hh], [hw, qy > 0 ? -hh : hh]]
+    const pts = ends.map(([x, y]) => {
+        const wx = Q.x + x * qc - y * qs - P.x, wy = Q.y + x * qs + y * qc - P.y
+        return [wx * -ny + wy * nx, wx * nx + wy * ny - reach]   // [面に沿った位置, 面からの距離]
+    })
+    const [p, q] = pts
+    for (const [e, o] of [[p, q], [q, p]]) {
+        let [t, h] = e
+        const lim = clamp(t, -side, side)
+        if (lim !== t) {
+            if (Math.abs(o[0] - t) < 1e-9) continue
+            const f = (lim - t) / (o[0] - t)
+            if (f < 0 || f > 1) continue
+            h += (o[1] - h) * f
+            t = lim
+        }
+        if (h > 0) continue
+        const f = flip ? -1 : 1
+        out.push(nx * f, ny * f, P.x - ny * t + nx * (reach + h), P.y + nx * t + ny * (reach + h), -h)
+    }
+}
+
+const ITER = 10
+const buf = []
+
+function moving(b) {
+    return b.awake || b.vx !== 0 || b.vy !== 0 || b.w !== 0
+}
+
+function wake(b) {
+    if (b.awake || (!b.im && !b.ii)) return
+    b.awake = true
+    b.quiet = 0
+    onWake(b)
+}
+
+// 接触点での B から見た A の相対速度
+function relVel(c) {
+    const { A, B } = c
+    c.ux = B.vx - B.w * c.by - A.vx + A.w * c.ay
+    c.uy = B.vy + B.w * c.bx - A.vy - A.w * c.ax
+}
+
+function push(c, jx, jy) {
+    const { A, B } = c
+    A.vx -= jx * c.ima
+    A.vy -= jy * c.ima
+    A.w -= (c.ax * jy - c.ay * jx) * c.iia
+    B.vx += jx * c.imb
+    B.vy += jy * c.imb
+    B.w += (c.bx * jy - c.by * jx) * c.iib
+}
+
+function findContacts() {
+    const list = []
+    for (const pair of S.pairs) {
+        const { A, B, box, other } = pair
+        if (!moving(A) && !moving(B)) continue
+        const o = other || B
+        const reach = pair.reach, dx = o.x - box.x, dy = o.y - box.y
+        if (dx * dx + dy * dy > reach * reach) continue
+        buf.length = 0
+        if (other) touchBox(box, other, buf)
+        else touchBall(box, B, buf)
+        for (let i = 0; i < buf.length; i += 5) {
+            const nx = buf[i], ny = buf[i + 1], px = buf[i + 2], py = buf[i + 3]
+            const c = {
+                A, B, nx, ny, pen: buf[i + 4], mu: pair.mu, jn: 0, jt: 0, want: 0,
+                ax: px - A.x, ay: py - A.y, bx: px - B.x, by: py - B.y,
+                ima: 0, iia: 0, imb: 0, iib: 0, ux: 0, uy: 0,
+            }
+            relVel(c)
+            const vn = c.ux * nx + c.uy * ny
+            // 休止中の物は、動いている物に触れられたら必ず起こす (起こさないと動かない壁として働いてしまう)
+            const struck = vn < -0.02
+            if (struck || (A.awake && !A.quiet)) wake(B)
+            if (struck || (B.awake && !B.quiet)) wake(A)
+            if (B.r) {
+                B.touching = true
+                if (-vn > B.hit) { B.hit = -vn; B.hitPart = box }
+                if (!B.hitPart) B.hitPart = box
+            }
+            if (vn < -0.5) c.want = -vn * pair.e
+            if (A.awake) { c.ima = A.im; c.iia = A.ii }
+            if (B.awake) { c.imb = B.im; c.iib = B.ii }
+            const an = c.ax * ny - c.ay * nx, bn = c.bx * ny - c.by * nx
+            const at = c.ax * nx + c.ay * ny, bt = c.bx * nx + c.by * ny
+            const m = c.ima + c.imb
+            const kn = m + an * an * c.iia + bn * bn * c.iib
+            if (!(kn > 0)) continue
+            c.kn = 1 / kn
+            c.kt = 1 / (m + at * at * c.iia + bt * bt * c.iib)
+            list.push(c)
+        }
+    }
+    return list
+}
+
+function stepBodies() {
+    for (const b of S.bodies) {
+        b.hit = 0
+        b.hitPart = null
+        b.touching = false
+        if (!b.awake) continue
+        if (b.hinge) {
+            // 軸まわりの重力トルクと、軸受けのわずかな摩擦
+            b.w -= G * (b.tx * Math.cos(b.a) - b.ty * Math.sin(b.a)) * b.ii * STEP
+            b.w *= 1 - 0.15 * STEP
+        } else {
+            b.vy -= G * STEP
+        }
+    }
+    const contacts = findContacts()
+    for (let k = 0; k < ITER; k++) {
+        for (const c of contacts) {
+            // 摩擦 (クーロン摩擦: 押す力 x 摩擦係数 が上限)
+            relVel(c)
+            const jt = clamp(c.jt - (-c.ux * c.ny + c.uy * c.nx) * c.kt, -c.mu * c.jn, c.mu * c.jn)
+            push(c, -c.ny * (jt - c.jt), c.nx * (jt - c.jt))
+            c.jt = jt
+            // 押し合い (引っ張る力は出ない)
+            relVel(c)
+            const jn = Math.max(0, c.jn - (c.ux * c.nx + c.uy * c.ny - c.want) * c.kn)
+            push(c, c.nx * (jn - c.jn), c.ny * (jn - c.jn))
+            c.jn = jn
+        }
+        for (const b of S.hinges) {
+            if ((b.a <= b.min && b.w < 0) || (b.a >= b.max && b.w > 0)) b.w = 0     // 止め具
+        }
+    }
+    for (const b of S.bodies) {
+        if (!b.awake) continue
+        if (b.r && b.touching) b.w -= clamp(b.w, -0.35 * STEP, 0.35 * STEP)          // 転がり抵抗
+        if (!b.hinge) {
+            b.x += b.vx * STEP
+            b.y += b.vy * STEP
+        }
+        b.a = clamp(b.a + b.w * STEP, b.min, b.max)
+    }
+    // 丸め誤差でできためり込みを、速度に影響を与えずに位置だけ戻す
+    for (const c of contacts) {
+        const p = 0.2 * Math.max(0, c.pen - 0.004) * c.kn
+        if (!p) continue
+        const { A, B } = c, x = p * c.nx, y = p * c.ny
+        A.x -= x * c.ima
+        A.y -= y * c.ima
+        A.a = clamp(A.a - (c.ax * y - c.ay * x) * c.iia, A.min, A.max)
+        B.x += x * c.imb
+        B.y += y * c.imb
+        B.a = clamp(B.a + (c.bx * y - c.by * x) * c.iib, B.min, B.max)
+    }
+    for (const b of S.bodies) {
+        if (!b.awake) continue
+        sync(b)
+        const slow = b.vx * b.vx + b.vy * b.vy < 0.0009 && Math.abs(b.w) < 0.06
+        b.quiet = slow ? b.quiet + STEP : 0
+        if (b.quiet > 0.5 && !b.free) {
+            b.awake = false
+            b.vx = b.vy = b.w = 0
+        }
+    }
 }
 
 // ============================================================================
 //  シミュレーション
 // ============================================================================
-function newBall(x, y) {
-    return { x, y, a: 0, vx: 0, vy: 0, w: 0, hitAt: -1, rolled: 0, rolls: 0 }
-}
-
-function seatOnBeam(b) {
-    const p = {}
-    placeOn(p, SEESAW.x, SEESAW.y, S.beam, SEESAW.seat, SEESAW.thick / 2 + R)
-    b.x = p.x
-    b.y = p.y
-    b.a = S.beam
-}
-
 function initSim() {
-    const start = restOn(M.P.rampA, -2.38)
+    const P = M.P, ss = SEESAW
+    const start = restOn(P.rampA, -2.38)
     S = {
-        t: 0, acc: 0,
-        gate: 0,
-        dom: [],
-        beam: SEESAW.from, launched: false,
-        panY: LIFT.low, panA: LIFT.rest, panV: 0, panW: 0, landedAt: -1, liftHum: 0, liftDone: false,
-        triggered: false, triggeredAt: 0, latch: 0,
-        ham: HAMMER.hold, hamW: 0, struck: false,
-        goal: false, goalPress: 0, goalX: M.P.goalButton.x, flag: FLAG.down, flagW: 0, flagT: 0,
-        red: newBall(start.x, start.y), blue: newBall(0, 0), gold: newBall(GOLD_X, GOLD_Y),
+        t: 0, acc: 0, gate: 0, latch: 0,
+        bodies: [], hinges: [], pairs: [],
+        landedAt: -1, liftHum: 0, liftDone: false, triggered: false, triggeredAt: 0,
+        goal: false, goalPress: 0, goalX: P.goalButton.x, flag: FLAG.down, flagW: 0, flagT: 0,
         goalMs: 0, showMs: 0, cues: [],
         log: {},            // 各ギミックが動いた時刻 (装置内の秒)
     }
-    for (let i = 0; i < DOMINO.n; i++) S.dom.push({ a: 0, w: 0, on: false })
-    seatOnBeam(S.blue)
+
+    // --- 剛体 ---
+    const ground = newBody("ground", 0, 0, 0, 0)
+    S.red = ballBody("red", start.x, start.y, MASS.red)
+    S.red.awake = true
+    S.dom = []
+    for (let i = 0; i < DOMINO.n; i++) {
+        const part = P["dom" + i], m = DOMINO.mass
+        S.dom.push(newBody("dom" + i, part.x, part.y, m, m * (part.w * part.w + part.h * part.h) / 12,
+            { index: i, boxes: [{ part, lx: 0, ly: 0 }] }))
+    }
+    S.beam = hingeBody("beam", ss.x, ss.y, ss.from, [
+        [P.beamL, MASS.beam * ss.left / ss.right, -ss.left / 2 * Math.cos(ss.bend), -ss.left / 2 * Math.sin(ss.bend), ss.bend],
+        [P.beam, MASS.beam, ss.right / 2, 0],
+        [P.cupL, MASS.cup, ss.seat - R - 0.05, 0.2],
+        [P.cupR, MASS.cup, ss.seat + R + 0.05, 0.17],
+    ], { min: ss.from, max: ss.to })
+    const seat = {}
+    placeOn(seat, ss.x, ss.y, ss.from, ss.seat, ss.thick / 2 + R)
+    S.blue = ballBody("blue", seat.x, seat.y, MASS.blue)
+    S.pan = newBody("pan", LIFT.x, LIFT.low, 0, 0,
+        { a: LIFT.rest, boxes: [{ part: P.pan, lx: 0, ly: 0 }, { part: P.panWall, lx: LIFT.w / 2, ly: 0.4 }] })
+    S.ham = hingeBody("hammer", HAMMER.x, HAMMER.y, HAMMER.hold, [
+        [P.hammerArm, MASS.arm, 0, -HAMMER.len / 2], [P.hammerHead, MASS.head, 0, -HAMMER.len],
+    ], { free: true })
+    S.gold = ballBody("gold", GOLD_X, GOLD_Y, MASS.gold)
+    S.bodies = [S.red, ...S.dom, S.beam, S.blue, S.ham, S.gold]
+    S.hinges = [S.beam, S.ham]
+    for (const b of [...S.bodies, S.pan]) sync(b)
+
+    // --- ぶつかり合う組 (反発係数 e, 摩擦係数 mu) ---
+    const size = (p) => Math.hypot(p.w, p.h) / 2
+    const withBall = (ball, body, keys, e, mu) => {
+        for (const k of keys) S.pairs.push({ A: body, B: ball, box: P[k], other: null, e, mu, reach: size(P[k]) + R })
+    }
+    const withBox = (A, ka, B, kb, e, mu) =>
+        S.pairs.push({ A, B, box: P[ka], other: P[kb], e, mu, reach: size(P[ka]) + size(P[kb]) })
+
+    withBall(S.red, ground, ["startWall", "rampA", "wallA", "rampB", "wallB", "rampC", "table", "tableStop"], 0.4, 0.5)
+    withBall(S.red, ground, ["gate"], 0, 0)
+    for (let i = 0; i < 4; i++) withBall(S.red, S.dom[i], ["dom" + i], 0.3, 0.3)
+    for (let i = 0; i < DOMINO.n; i++) {
+        withBox(ground, "table", S.dom[i], "dom" + i, 0, 0.7)
+        if (i) withBox(S.dom[i - 1], "dom" + (i - 1), S.dom[i], "dom" + i, 0.05, 0.15)
+    }
+    withBox(ground, "toe", S.dom[DOMINO.n - 1], "dom" + (DOMINO.n - 1), 0, 0.7)
+    withBox(S.dom[DOMINO.n - 1], "dom" + (DOMINO.n - 1), S.beam, "beamL", 0, 0.15)
+    withBall(S.blue, S.beam, ["beam", "cupL", "cupR"], 0, 0.4)
+    withBall(S.blue, S.pan, ["pan", "panWall"], 0.2, 0.5)
+    withBall(S.blue, ground, ["rampD", "bumper"], 0.25, 0.5)
+    withBall(S.gold, S.ham, ["hammerHead"], 0.4, 0.2)
+    const stairs = []
+    for (let i = 0; i < STAIR.n; i++) stairs.push("step" + i)
+    withBall(S.gold, ground, ["tee", "kicker", ...stairs, "landing", "goalButton", "goalBox"], 0.62, 0.5)
 }
 
-// 玉 (円) と 1 枚の箱の衝突。戻り値は当たった強さ (0 = 接触なし)
-function hit(b, box, bounce, grip) {
-    const c = Math.cos(box.a), s = Math.sin(box.a)
-    const dx = b.x - box.x, dy = b.y - box.y
-    const lx = dx * c + dy * s, ly = -dx * s + dy * c
-    const ex = lx - clamp(lx, -box.w / 2, box.w / 2)
-    const ey = ly - clamp(ly, -box.h / 2, box.h / 2)
-    const dist = Math.hypot(ex, ey)
-    if (dist >= R || dist < 1e-9) return 0
+function mark(name) {
+    if (S.log[name] === undefined) S.log[name] = S.t
+}
 
-    // 法線の向きへ押し戻す
-    const nx = (ex * c - ey * s) / dist, ny = (ex * s + ey * c) / dist
-    b.x += nx * (R - dist)
-    b.y += ny * (R - dist)
+const SCALE = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19]  // 長音階 (半音数)
 
-    // 接触点の相対速度 (箱が動いている場合も考慮)
-    const rx = b.x - nx * R - box.cx, ry = b.y - ny * R - box.cy
-    const ux = b.vx - (box.vx - box.va * ry), uy = b.vy - (box.vy + box.va * rx)
-    const vn = ux * nx + uy * ny
-    if (vn >= 0) return 0.0001
-    const jn = -vn * (1 + (vn < -0.7 ? bounce : 0))
-    b.vx += jn * nx
-    b.vy += jn * ny
-
-    // 摩擦で滑りを打ち消し、回転に変える (一様な球の転がり)
-    const slip = -ux * ny + uy * nx - b.w * R
-    const jt = clamp(-slip * 2 / 7, -grip * jn, grip * jn)
-    b.vx -= jt * ny
-    b.vy += jt * nx
-    b.w -= jt * 2.5 / R
-    return -vn
+// 静止していた剛体が、ぶつかられて動き出した瞬間
+function onWake(b) {
+    if (b.index !== undefined && S.log["domino" + (b.index + 1)] === undefined) {
+        mark("domino" + (b.index + 1))
+        sound("wood1", 0.8, 0.8 * Math.pow(2, SCALE[b.index % SCALE.length] / 12), b.x, TABLE_Y)
+    } else if (b === S.beam) {
+        mark("seesaw")
+        sound("wood3", 1, 0.7, b.x, b.y)
+    } else if (b === S.gold && S.log.strike === undefined) {
+        mark("strike")
+        sound("successfulBowHit", 1, 0.8, b.x, b.y)
+        sound("stone2", 1, 1.3, b.x, b.y)
+    }
 }
 
 // 転がる音。一定の距離ごとに鳴らすので、玉が速いほど間隔が詰まり、音も高くなる
@@ -402,205 +653,99 @@ function rollSound(b) {
     sound("step_wood" + (1 + b.rolls % 6), 0.1 + speed * 0.05, 1 + speed * 0.1, b.x, b.y)
 }
 
-// soundName に null を渡すと無音 (呼び出し側で鳴らす)
-function moveBall(b, boxes, bounce, soundName) {
-    b.vy -= G * STEP
-    b.x += b.vx * STEP
-    b.y += b.vy * STEP
-    let strongest = 0, which = null
-    for (const box of boxes) {
-        const power = hit(b, box, bounce, 0.5)
-        if (power > strongest) { strongest = power; which = box }
-    }
-    if (strongest > 0) {
-        // 転がり抵抗
-        const drag = 1 - 0.12 * STEP
-        b.vx *= drag
-        b.vy *= drag
-        b.w *= drag
-    }
-    b.a += b.w * STEP
-    if (strongest > 0 && soundName) rollSound(b)
-    if (strongest > 1 && S.t - b.hitAt > 0.09) {
-        b.hitAt = S.t
-        if (soundName) sound(soundName, 0.25 + strongest * 0.1, 0.9 + strongest * 0.08, b.x, b.y)
-    }
-    return which
+// 玉がぶつかった強さに応じた音。soundName が null なら鳴らさない。強く当たったとき true
+function ballSound(b, soundName) {
+    if (b.touching) rollSound(b)
+    if (b.hit < 1 || S.t - b.hitAt < 0.09) return false
+    b.hitAt = S.t
+    if (soundName) sound(soundName, 0.25 + b.hit * 0.1, 0.9 + b.hit * 0.08, b.x, b.y)
+    return true
 }
 
-function mark(name) {
-    if (S.log[name] === undefined) S.log[name] = S.t
-}
-
-// ドミノ i が次のドミノ (角度 nextA) にもたれかかる限界の角度
-function leanLimit(nextA) {
-    return nextA + Math.asin(clamp((DOMINO.gap * Math.cos(nextA) - DOMINO.w) / DOMINO.h, -1, 1))
-}
-
-// 最後のドミノの先端がシーソーの上面を押すときのシーソーの角度
-function beamFromDomino(a) {
-    const px = DOMINO.x0 + (DOMINO.n - 1) * DOMINO.gap + DOMINO.w / 2 + DOMINO.h * Math.sin(a)
-    const py = TABLE_Y + DOMINO.h * Math.cos(a)
-    const dx = px - SEESAW.x, dy = py - SEESAW.y
-    return Math.atan2(-dx, dy) - Math.acos(clamp(SEESAW.thick / 2 / Math.hypot(dx, dy), -1, 1))
-}
-
-const SCALE = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19]  // 長音階 (半音数)
-
-function tipDomino(i, speed) {
-    const d = S.dom[i]
-    d.on = true
-    d.w = speed
-    mark("domino" + (i + 1))
-    sound("wood1", 0.8, 0.8 * Math.pow(2, SCALE[i % SCALE.length] / 12), DOMINO.x0 + i * DOMINO.gap, TABLE_Y)
-}
-
-function stepDominoes() {
-    for (let i = DOMINO.n - 1; i >= 0; i--) {
-        const d = S.dom[i]
-        if (!d.on || d.a >= DOMINO.end) continue
-        d.w += 1.5 * G / DOMINO.h * Math.sin(d.a) * STEP
-        const next = S.dom[i + 1]
-        if (!next && beamFromDomino(d.a) > SEESAW.from) d.w = 1.5   // シーソーの重さを受けて減速
-        d.a += d.w * STEP
-        if (next) {
-            const limit = leanLimit(next.a)
-            if (d.a >= limit) {
-                if (!next.on) tipDomino(i + 1, Math.max(1.2, d.w * 0.8))
-                d.a = limit
-                d.w = Math.min(d.w, next.w)
-            }
-        }
-        if (d.a >= DOMINO.end) { d.a = DOMINO.end; d.w = 0 }
-    }
-}
-
-function stepSeesaw() {
-    if (S.launched) return
-    const target = clamp(beamFromDomino(S.dom[DOMINO.n - 1].a), SEESAW.from, SEESAW.to)
-    if (target > S.beam) {
-        if (S.log.seesaw === undefined) sound("wood3", 1, 0.7, SEESAW.x, SEESAW.y)
-        mark("seesaw")
-        S.beam = target
-    }
-    seatOnBeam(S.blue)
-    if (S.beam >= SEESAW.to - 0.004 || S.dom[DOMINO.n - 1].a >= DOMINO.end) {
-        // 受け皿の中央へ届く放物線の初速を求めて打ち出す
-        const T = 1.45, b = S.blue
-        const tx = LIFT.x - 0.1, ty = LIFT.low + 0.08 + R
-        S.launched = true
-        b.vx = (tx - b.x) / T
-        b.vy = (ty - b.y) / T + 0.5 * G * T
-        b.w = -5
-        mark("launch")
-        sound("bow", 0.9, 0.8, b.x, b.y)
-        sound("cryptWhoosh", 0.5, 1.8, b.x, b.y)
-    }
-}
-
+// リフトはモーターで動く。玉は台との接触だけで運ばれる
 function stepLift() {
-    S.panV = 0
-    S.panW = 0
+    const pan = S.pan
+    pan.vy = 0
+    pan.w = 0
     if (S.landedAt < 0) return
-    const t = S.t - S.landedAt - 0.6           // 着地して玉が落ち着いてから上がる
+    const t = S.t - S.landedAt - 0.9           // 玉が落ち着いてから上がる
     if (t < 0) return
     mark("lift")
     const y = LIFT.low + (LIFT.high - LIFT.low) * ease(t / LIFT.sec)
-    S.panV = (y - S.panY) / STEP
-    S.panY = y
+    pan.vy = (y - pan.y) / STEP
+    pan.y = y
     if (t < LIFT.sec) {
         if (S.t - S.liftHum > 0.3) {
             S.liftHum = S.t
             sound("reel", 0.45, 0.8 + 0.8 * t / LIFT.sec, LIFT.x, y)
         }
-        return
+    } else {
+        if (!S.liftDone) {
+            S.liftDone = true
+            mark("liftTop")
+            sound("rpgMetalLatch", 0.9, 1, LIFT.x, y)
+            sound("rpgCreak1", 0.8, 1.2, LIFT.x, y)
+        }
+        const a = LIFT.rest + (LIFT.tilt - LIFT.rest) * ease((t - LIFT.sec - 0.15) / 0.6)
+        pan.w = (a - pan.a) / STEP
+        pan.a = a
     }
-    if (!S.liftDone) {
-        S.liftDone = true
-        mark("liftTop")
-        sound("rpgMetalLatch", 0.9, 1, LIFT.x, y)
-        sound("rpgCreak1", 0.8, 1.2, LIFT.x, y)
-    }
-    const a = LIFT.rest + (LIFT.tilt - LIFT.rest) * ease((t - LIFT.sec - 0.15) / 0.6)
-    S.panW = (a - S.panA) / STEP
-    S.panA = a
-}
-
-function stepHammer() {
-    if (!S.triggered) return
-    S.latch = Math.min(1, S.latch + STEP / 0.2)
-    if (S.t - S.triggeredAt < 0.2) return
-    if (S.log.hammer === undefined) {
-        sound("rpgMetalLatch", 0.8, 1.5, HAMMER.x, HAMMER.y)     // 留め具が外れる
-        sound("cryptWhoosh", 0.7, 1.1, HAMMER.x, HAMMER.y)
-    }
-    mark("hammer")
-    // 振り子の運動方程式 (打撃後はゆっくり減衰する)
-    S.hamW += (-G / HAMMER.len * Math.sin(S.ham) - (S.struck ? 0.35 : 0) * S.hamW) * STEP
-    S.ham += S.hamW * STEP
-    if (!S.struck && HAMMER.x + HAMMER.len * Math.sin(S.ham) - HAMMER.headW / 2 <= GOLD_X + R) {
-        const speed = Math.abs(S.hamW) * HAMMER.len
-        S.struck = true
-        S.hamW *= 0.62
-        S.gold.vx = -speed * 0.47
-        S.gold.vy = speed * 0.3
-        S.gold.w = -12                       // 逆回転。最初の着地で減速し、1 段ずつ跳ねる速さになる
-        mark("strike")
-        sound("successfulBowHit", 1, 0.8, GOLD_X, GOLD_Y)
-        sound("stone2", 1, 1.3, GOLD_X, GOLD_Y)
-    }
+    sync(pan)
 }
 
 function stepWorld() {
-    const P = M.P
+    const P = M.P, red = S.red, blue = S.blue, gold = S.gold
     S.t += STEP
     S.gate = Math.min(1, S.gate + STEP / 0.35)
-
-    // 赤い玉: 発射台 -> ジグザグ坂 -> ドミノ
-    const redBoxes = [P.startWall, P.rampA, P.wallA, P.rampB, P.wallB, P.rampC, P.table]
-    if (S.gate < 0.6) redBoxes.push(P.gate)
-    if (!S.dom[0].on) redBoxes.push(P.dom0)
-    const touched = moveBall(S.red, redBoxes, 0.4, "wood2")
-    if (touched === P.wallA) mark("wallA")
-    if (touched === P.wallB) mark("wallB")
-    if (touched === P.dom0 && !S.dom[0].on) tipDomino(0, 1.9)
-
-    stepDominoes()
-    stepSeesaw()
-
-    // 青い玉: 放物線 -> リフト -> 上段レール -> スイッチ
     stepLift()
-    if (S.launched) {
-        const boxes = [P.pan, P.panWall, P.rampD, P.bumper]
-        const b = S.blue
-        const on = moveBall(b, boxes, 0.22, "step_stone1")
-        if (S.landedAt < 0 && (on === P.pan || on === P.panWall)) {
-            S.landedAt = S.t
-            mark("land")
-            sound("rpgMetalPot1", 0.9, 1, b.x, b.y)
-        }
-        if (!S.triggered && S.liftDone && b.x < P.trigger.x + 0.1 && b.y < 10.3) {
-            S.triggered = true
-            S.triggeredAt = S.t
-            mark("trigger")
-            sound("rpgMetalClick", 1, 1, b.x, b.y)
+    stepBodies()
+
+    // 赤い玉
+    ballSound(red, "wood2")
+    if (red.hitPart === P.wallA) mark("wallA")
+    if (red.hitPart === P.wallB) mark("wallB")
+
+    // 青い玉
+    ballSound(blue, "step_stone1")
+    if (S.log.launch === undefined && blue.awake && !blue.touching) {
+        mark("launch")
+        sound("bow", 0.9, 0.8, blue.x, blue.y)
+        sound("cryptWhoosh", 0.5, 1.8, blue.x, blue.y)
+    }
+    if (S.landedAt < 0 && (blue.hitPart === P.pan || blue.hitPart === P.panWall)) {
+        S.landedAt = S.t
+        mark("land")
+        sound("rpgMetalPot1", 0.9, 1, blue.x, blue.y)
+    }
+    if (!S.triggered && S.liftDone && blue.hitPart === P.rampD && blue.x < P.trigger.x + 0.1) {
+        S.triggered = true
+        S.triggeredAt = S.t
+        mark("trigger")
+        sound("rpgMetalClick", 1, 1, blue.x, blue.y)
+    }
+
+    // スイッチを踏むと留め具が抜け、ハンマーは自重だけで振れる
+    if (S.triggered) {
+        S.latch = Math.min(1, S.latch + STEP / 0.2)
+        if (S.latch >= 1 && !S.ham.awake) {
+            S.ham.awake = true
+            mark("hammer")
+            sound("rpgMetalLatch", 0.8, 1.5, HAMMER.x, HAMMER.y)
+            sound("cryptWhoosh", 0.7, 1.1, HAMMER.x, HAMMER.y)
         }
     }
 
-    stepHammer()
-
-    // 金の玉: 打撃 -> 階段 -> ゴールボタン
-    if (S.struck) {
-        const boxes = [P.landing, P.goalButton]
-        for (let i = 0; i < STAIR.n; i++) boxes.push(P["step" + i])
-        const on = moveBall(S.gold, boxes, 0.62, null)
-        if (S.gold.hitAt === S.t && on !== P.goalButton && !S.goal) {
+    // 金の玉
+    const goldHit = ballSound(gold, null)
+    const part = gold.hitPart
+    if (part && !S.goal && S.log.strike !== undefined) {
+        if (part === P.goalButton) reachGoal()
+        else if (goldHit && (part === P.landing || part.key.slice(0, 4) === "step")) {
             // 1 段ごとにドレミファソラシと上がり、ゴールのファンファーレの「ド」へつながる
-            const note = SCALE[clamp(Math.round((STAIR.x - S.gold.x) / STAIR.w), 0, 6)]
-            sound("harp_pling", 1, Math.pow(2, note / 12 - 1), S.gold.x, S.gold.y)
+            mark("stairs")
+            const note = SCALE[part === P.landing ? 6 : Number(part.key.slice(4))]
+            sound("harp_pling", 1, Math.pow(2, note / 12 - 1), gold.x, gold.y)
         }
-        if (on && on !== P.goalButton) mark("stairs")
-        if (on === P.goalButton && !S.goal) reachGoal()
     }
 
     if (S.goal) {
@@ -857,6 +1002,8 @@ tick = (ms) => {
 
         S.acc += dt / 1000 * (M.slow ? CFG.slowRate : 1)
         while (S.acc >= STEP - 1e-9) {
+            // 処理時間の上限で計算が途中で打ち切られると姿勢が壊れるため、手前で止めて続きは次の tick で行う
+            if (call("isNearInterrupt") === true) { S.acc = Math.min(S.acc, 0.1); break }
             S.acc -= STEP
             stepWorld()
         }
