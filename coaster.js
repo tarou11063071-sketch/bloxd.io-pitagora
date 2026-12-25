@@ -5,11 +5,12 @@
 //  コマンド: !ride (乗る)  !go か橙の箱 (すぐ発車)  !view (視点の切替)  !exit (降りる)
 //            !coaster (作り直し)
 //            !fix  (レールがばらばらに見えるとき。向きの計算方法を順に切り替える)
+//            !debug (うまく動かないとき、今の状態と失敗した処理をチャットに出す)
 //            !roll (宙返りで画面の傾きが変なとき。正 -> 逆 -> なし の順に切り替える)
 //
 //  物理    : 列車は 75 ブロックの高さから、重力・空気抵抗・摩擦だけで走る。
 //            外から押すのは 乗り場の送り出し・巻き上げ・ロケット加速・ブレーキ だけ。
-//  文字    : 画面に出すのは発車前の 3, 2, 1 だけ。操作の返事は音で知らせる (作れなかったときだけチャットに理由を出す)
+//  文字    : 画面に出すのは発車前の 3, 2, 1 だけ。操作の返事は音で知らせる (作れなかったときと !debug だけチャットに出す)
 //  注意    : ワールドのブロックは一切変更しない (すべてメッシュ)。
 // ============================================================================
 
@@ -40,7 +41,7 @@ const DEG = Math.PI / 180
 const STEP = 1 / 60
 const CARS = 3, CAR_GAP = 3.2, SEATS = 2
 const TAG = "[コースター] "
-const DB_KEY = "coaster_state", DB_SET = "coaster_settings"
+const DB_KEY = "coaster_state", DB_SET = "coaster_settings", DB_RIDERS = "coaster_riders"
 
 const COL = {
     red: [255, 50, 50], white: [245, 246, 250], gold: [255, 200, 40], orange: [255, 130, 30],
@@ -59,7 +60,9 @@ const PAINT = {
 const M = {
     mode: "none",           // none / building / ready / count / run
     parts: [], P: {}, trash: [], trashWait: 0,
-    job: null, restarts: 0, wantBuild: CFG.autoBuild, cleaned: false,
+    job: null, restarts: 0, ghosts: 0, wantBuild: CFG.autoBuild, cleaned: false,
+    todo: [],               // 受け付けた操作。1 tick に 1 つずつ行う
+    tasks: [],              // 乗り降りの設定。1 tick に少しずつ進める
     wantRide: [],           // コースができる前に乗ろうとした人。完成したら自動で乗せる
     rot: CFG.rotMode, roll: CFG.roll,
     riders: {},             // プレイヤー ID -> { car, seat, view, saved, rollSent }
@@ -78,7 +81,7 @@ function call(name, ...args) {
         return api[name](...args)
     } catch (e) {
         if (!warned[name]) {
-            warned[name] = true
+            warned[name] = String(e).slice(0, 120)
             try { console.log(TAG + "API error " + name + ": " + e) } catch (e2) { /* 何もしない */ }
         }
         return undefined
@@ -573,7 +576,8 @@ function removeMesh(id) {
 }
 
 function destroyAll() {
-    for (const id of riderIds()) leave(id, false)
+    for (const id of riderIds()) leave(id, false, true)
+    while (M.tasks.length) runTasks(M.tasks[0].id)
     for (const part of M.parts) {
         if (part.id !== null) removeMesh(part.id)
         part.id = null
@@ -593,20 +597,30 @@ function retryTrash(ms) {
     M.trash = M.trash.filter((t) => call("deleteMeshEntity", t.id) !== true && ++t.tries < 5)
 }
 
-// メッシュの ID と乗客の元の設定を保存し、走行中にコードを保存し直しても後始末できるようにする
+// メッシュの ID を保存し、コードを保存し直しても後始末できるようにする
 function saveState() {
+    const ids = M.parts.filter((p) => p.id !== null).map((p) => p.id)
+    call("setLobbyDbValue", DB_KEY, JSON.stringify({ o: CFG.origin, ids }))
+}
+
+// 乗客の元の設定も保存し、走行中に保存し直されても元へ戻せるようにする
+function saveRiders() {
     const riders = {}
     for (const id of riderIds()) riders[id] = M.riders[id].saved
-    const ids = M.parts.filter((p) => p.id !== null).map((p) => p.id)
-    call("setLobbyDbValue", DB_KEY, JSON.stringify({ o: CFG.origin, ids, riders }))
+    try {
+        call("setLobbyDbValue", DB_RIDERS, JSON.stringify(riders))
+    } catch (e) { /* 保存できなくても乗車は続ける */ }
 }
 
 function* cleanLeftovers() {
-    const raw = call("getLobbyDbValue", DB_KEY)
-    if (typeof raw !== "string") return
     try {
-        const old = JSON.parse(raw), here = players()
-        for (const id of old.ids) {
+        const riders = JSON.parse(call("getLobbyDbValue", DB_RIDERS) || "{}"), here = players()
+        for (const id in riders) if (here.includes(id)) yield* restore(id, riders[id])
+    } catch (e) { /* 壊れた値は捨てる */ }
+    call("deleteLobbyDbValue", DB_RIDERS)
+    try {
+        const old = JSON.parse(call("getLobbyDbValue", DB_KEY) || "{}")
+        for (const id of old.ids || []) {
             // ID が別の物に使い回されていないよう、装置の範囲内にある物だけ消す
             const p = call("getPosition", id)
             if (p && Math.abs(p[0] - old.o[0]) < 160 && Math.abs(p[1] - old.o[1] - 40) < 60 && Math.abs(p[2] - old.o[2] - 37) < 70) {
@@ -614,9 +628,33 @@ function* cleanLeftovers() {
             }
             yield
         }
-        for (const id in old.riders) if (here.includes(id)) restore(id, old.riders[id], true)
     } catch (e) { /* 壊れた値は捨てる */ }
     call("deleteLobbyDbValue", DB_KEY)
+}
+
+// 保存に失敗して ID が分からなくなった古いコースを探して消す。
+// 残っていると、古い列車が新しい列車に重なって見え、押しても反応しない。
+// コースと同じ位置にあるメッシュだけを対象にする
+function* cleanGhosts() {
+    const cell = (x, y, z) => Math.round(x / 2) + "," + Math.round(y / 2) + "," + Math.round(z / 2)
+    const spots = new Set()
+    for (let i = 0; i < T.N; i++) {
+        const p = T.p[i], u = T.u[i]
+        for (const h of [0, 1]) spots.add(cell(p[0] + u[0] * h, p[1] + u[1] * h, p[2] + u[2] * h))
+        if (i % 30 === 0) yield
+    }
+    for (const part of M.parts) spots.add(cell(part.x, part.y, part.z))
+    yield
+    const found = call("getEntitiesInRect", world([-135, -5, -10]), world([140, 85, 82])) || []
+    const here = new Set(players())
+    for (const id of found) {
+        if (here.has(id)) continue
+        const q = call("getPosition", id)
+        if (q && spots.has(cell(q[0] - CFG.origin[0], q[1] - CFG.origin[1], q[2] - CFG.origin[2]))) {
+            if (call("deleteMeshEntity", id) === true) M.ghosts++       // メッシュ以外は消えない
+        }
+        yield
+    }
 }
 
 function loadSettings() {
@@ -657,6 +695,7 @@ function* buildJob() {
     yield* defineParts()
     poseTrain()
     yield
+    yield* cleanGhosts()
 
     let fails = 0
     for (let i = 0; i < M.parts.length; i++) {
@@ -687,7 +726,7 @@ function* buildJob() {
     saveState()
     yield
     const waiting = M.wantRide.splice(0), here = players()
-    for (const id of waiting) if (here.includes(id)) board(id)
+    for (const id of waiting) if (here.includes(id)) M.todo.push([board, id])
 }
 
 function beginBuild() {
@@ -744,58 +783,92 @@ function board(playerId) {
     }
     if (car < 0) { reply(playerId, false); return }
 
-    const saved = { pos: call("getPosition", playerId) || null, opts: {} }
-    const options = { ...RIDE_OPTIONS }
-    if (CFG.music) options.music = CFG.music
-    for (const key in options) {
-        const v = call("getClientOption", playerId, key)
-        if (v !== undefined) saved.opts[key] = v
-    }
-    for (const key in options) call("setClientOption", playerId, key, options[key])
+    runTasks(playerId)                      // 前回の降車の設定が残っていれば先に終える
+    const p = call("getPosition", playerId)
+    const saved = { pos: p ? [p[0], p[1], p[2]] : null, opts: {}, keys: [] }
     M.riders[playerId] = { car, seat, view: CFG.view, saved, rollSent: 0, fov: CFG.fov, viewWait: 600 }
-    call("setPlayerPose", playerId, "sitting")
-    for (const part of M.parts) {
-        if (part.prompt === "RIDE" && part.id !== null) call("setOtherEntitySetting", playerId, part.id, "interactable", false)
-    }
-    seatRider(playerId)
-    saveState()
-    sound("seatbeltClick", 1, 1)
+    // 発車の準備を先に決める。この後の設定が途中で止まっても、列車は必ず動く
     if (M.mode === "ready") {
         M.mode = "count"
         M.count = CFG.waitSec
         sound("doorbell", 0.8, 1)
     }
+    seatRider(playerId)
+    M.tasks.push({ id: playerId, gen: setUp(playerId, saved) })
+}
+
+function* setUp(playerId, saved) {
+    const options = { ...RIDE_OPTIONS }
+    if (CFG.music) options.music = CFG.music
+    for (const key in options) {
+        const v = call("getClientOption", playerId, key)
+        saved.keys.push(key)
+        if (v === null || ["number", "string", "boolean"].includes(typeof v)) saved.opts[key] = v
+        call("setClientOption", playerId, key, options[key])
+        yield
+    }
+    call("setPlayerPose", playerId, "sitting")
+    call("playSound", playerId, "seatbeltClick", 1, 1)
+    yield
+    for (const part of M.parts) {
+        if (!part.prompt || part.id === null) continue
+        if (part.key === "btnGo") continue
+        call("setOtherEntitySetting", playerId, part.id, "interactable", false)
+        yield
+    }
+    saveRiders()
+}
+
+// 途中の設定を進める。playerId を渡すと、その人の分を最後まで終える
+function runTasks(playerId) {
+    if (playerId !== undefined) {
+        for (const task of M.tasks) if (task.id === playerId) while (!task.gen.next().done) { /* 最後まで進める */ }
+        M.tasks = M.tasks.filter((task) => task.id !== playerId)
+        return
+    }
+    for (let n = 0; n < 6 && M.tasks.length; n++) {
+        let done = true
+        try { done = M.tasks[0].gen.next().done } catch (e) { warned.task = String(e).slice(0, 120) }
+        if (done) M.tasks.shift()
+    }
 }
 
 // 乗る前の設定と場所へ戻す
-function restore(playerId, saved, goBack) {
+function* restore(playerId, saved) {
     call("setClientOption", playerId, "gameCamera", { mode: "default", blendInMs: 400 })
-    for (const key in { ...RIDE_OPTIONS, ...saved.opts }) {
-        if (key in saved.opts) call("setClientOption", playerId, key, saved.opts[key])
-        else call("setClientOptionToDefault", playerId, key)
-    }
-    if (CFG.music) {
-        if ("music" in saved.opts) call("setClientOption", playerId, "music", saved.opts.music)
-        else call("setClientOptionToDefault", playerId, "music")
-    }
+    if (saved.pos) call("setPosition", playerId, saved.pos[0], saved.pos[1], saved.pos[2])
+    call("setVelocity", playerId, 0, 0, 0)
+    call("preventFallDamageNextGrounding", playerId)
     call("setPlayerPose", playerId, "standing")
     call("setOtherEntitySetting", playerId, playerId, "opacity", 1)
-    call("preventFallDamageNextGrounding", playerId)
-    call("setVelocity", playerId, 0, 0, 0)
-    if (goBack && saved.pos) call("setPosition", playerId, saved.pos[0], saved.pos[1], saved.pos[2])
+    yield
+    for (const key of saved.keys || []) {
+        if (key in saved.opts) call("setClientOption", playerId, key, saved.opts[key])
+        else call("setClientOptionToDefault", playerId, key)
+        yield
+    }
 }
 
-function leave(playerId, tell) {
-    const rider = M.riders[playerId]
-    if (!rider) return
-    delete M.riders[playerId]
-    restore(playerId, rider.saved, true)
+function* stepOff(playerId, saved, tell) {
+    yield* restore(playerId, saved)
     for (const part of M.parts) {
-        if (part.prompt && part.id !== null) call("setOtherEntitySetting", playerId, part.id, "interactable", true)
+        if (!part.prompt || part.id === null) continue
+        call("setOtherEntitySetting", playerId, part.id, "interactable", true)
+        yield
     }
     if (tell) call("playSound", playerId, "seatbeltClick", 1, 0.8)
+    saveRiders()
+}
+
+// now = true のときは、その場で最後まで戻す (退出・終了のとき)
+function leave(playerId, tell, now) {
+    const rider = M.riders[playerId]
+    if (!rider) { if (now) runTasks(playerId); return }
+    delete M.riders[playerId]
     if (M.mode === "count" && !riderIds().length) M.mode = "ready"
-    if (M.mode !== "none") saveState()
+    M.tasks = M.tasks.filter((task) => task.id !== playerId)    // 乗る途中の設定は打ち切る
+    M.tasks.push({ id: playerId, gen: stepOff(playerId, rider.saved, tell) })
+    if (now) runTasks(playerId)
 }
 
 // 乗った直後は列車がまだ画面に届いていないことがあるため、少し待ってから視点を移す
@@ -1053,9 +1126,11 @@ function changeRoll(playerId) {
 }
 
 function sendTrain() {
-    poseTrain()
+    const used = new Set(riderIds().map((id) => (M.riders[id].view === "chase" ? CARS : M.riders[id].car)))
     for (const part of M.parts) {
         if (part.key === "btnRide") break           // ここより前が、動くパーツ (カメラの目印と列車)
+        const eye = /^(eye|aim)(\d)$/.exec(part.key)
+        if (eye && R.v > 0 && !used.has(Number(eye[2]))) continue      // 誰も使っていない目印は送らない
         sendPose(part)
     }
 }
@@ -1074,15 +1149,17 @@ function runTick(ms) {
         R.t += STEP
     }
     if (!riderIds().length && !R.done) {            // 全員が降りたら乗り場へ戻す
-        newRun()
-        sendTrain()
         M.mode = "ready"
+        newRun()
+        poseTrain()
+        sendTrain()
         return
     }
     R.g = R.done ? 1 : feelG()
-    sendTrain()
+    poseTrain()
+    carryRiders(ms)                         // 人と視点を先に送る
     sendRoll()
-    carryRiders(ms)
+    sendTrain()
     if (!R.done) {
         effects(ms)
         return
@@ -1090,10 +1167,11 @@ function runTick(ms) {
     if (!R.doneMs) finish()
     R.doneMs += ms
     if (R.doneMs >= 2500) {
+        M.mode = "ready"
         for (const id of riderIds()) leave(id, true)
         newRun()
+        poseTrain()
         sendTrain()
-        M.mode = "ready"
     }
 }
 
@@ -1108,6 +1186,12 @@ tick = (ms) => {
         if (M.wantBuild && players().length && chunkReady()) beginBuild()
         else if (M.job) stepBuild()
 
+        if (M.todo.length) {
+            const [action, playerId] = M.todo.shift()
+            action(playerId)
+        }
+        if (M.tasks.length) runTasks()
+
         // !fix の後の送り直し (1 tick に 60 個ずつ)
         if (M.resend !== null && M.mode !== "building") {
             for (let n = 0; n < 60 && M.resend < M.parts.length; n++) sendPose(M.parts[M.resend++])
@@ -1115,53 +1199,88 @@ tick = (ms) => {
         }
 
         if (M.mode === "count") {
+            countDown(dt)
             carryRiders(dt)
             sendRoll()
-            countDown(dt)
         } else if (M.mode === "run") {
             runTick(dt)
         }
     } catch (e) {
         if (!warned.tick) {
-            warned.tick = true
+            warned.tick = String(e).slice(0, 120)
             try { console.log(TAG + "tick error: " + e) } catch (e2) { /* 何もしない */ }
         }
     }
 }
 
-onPlayerAltAction = (playerId, x, y, z, block, targetEId) => {
-    if (targetEId === null || targetEId === undefined) return
-    const part = M.parts.find((p) => p.prompt && p.id === targetEId)
-    if (!part) return
-    // 押しっぱなしで連続して呼ばれるため間引く
+// 視線の先にある、押せるパーツを探す (ゲームが相手を教えてくれないときの備え)
+function lookedAt(playerId) {
+    const info = call("getPlayerFacingInfo", playerId)
+    if (!info || !info.camPos || !info.dir) return null
+    let best = null, near = 9
+    for (const part of M.parts) {
+        if (!part.prompt || part.id === null) continue
+        const d = sub(world([part.x, part.y, part.z]), info.camPos), t = dot(d, info.dir)
+        if (t < 0 || t > near) continue
+        const miss = Math.hypot(d[0] - info.dir[0] * t, d[1] - info.dir[1] * t, d[2] - info.dir[2] * t)
+        if (miss < 0.9) { best = part; near = t }
+    }
+    return best
+}
+
+function press(playerId, targetEId) {
+    if (M.riders[playerId] && M.mode === "run") return
+    // 押しっぱなしや、同じ操作で 2 つのコールバックが来たときは間引く
     const now = call("now") || 0
     const last = lastClick[playerId]
-    lastClick[playerId] = now
     if (last !== undefined && now - last < 350) return
-    if (part.key === "btnGo") requestGo(playerId)
-    else board(playerId)
+    let part = targetEId ? M.parts.find((p) => p.prompt && p.id === targetEId) : null
+    if (!part) part = lookedAt(playerId)
+    if (!part) return
+    lastClick[playerId] = now
+    M.todo.push([part.key === "btnGo" ? requestGo : board, playerId])
+}
+
+// うまく動かないときの調査用。今の状態と API の失敗をチャットに出す
+function report(playerId) {
+    const made = M.parts.filter((p) => p.id !== null).length, rider = M.riders[playerId]
+    const p = call("getPosition", playerId)
+    say(playerId, "状態=" + M.mode + " 作成=" + made + "/" + M.parts.length + " 残骸=" + M.ghosts + " やり直し=" + M.restarts
+        + " 乗客=" + riderIds().length + " 待ち=" + M.todo.length + "/" + M.tasks.length
+        + (R ? " 速さ=" + R.v.toFixed(1) + " 距離=" + R.s.toFixed(0) + " 残り秒=" + M.count.toFixed(1) : ""))
+    say(playerId, "自分=" + (rider ? rider.car + "-" + rider.seat + " " + rider.view : "乗っていない")
+        + " 位置=" + (p ? [p[0], p[1], p[2]].map((v) => Math.round(v)).join(",") : "不明")
+        + (R && T ? " 列車=" + world(along(T.p, R.s)).map((v) => Math.round(v)).join(",") : ""))
+    const errors = Object.keys(warned)
+    say(playerId, errors.length ? "失敗: " + errors.map((k) => k + " (" + warned[k] + ")").join(" / ") : "失敗なし")
+}
+
+onPlayerAltAction = (playerId, x, y, z, block, targetEId) => press(playerId, targetEId)
+
+onPlayerClick = (playerId, wasAltClick, x, y, z, block, targetEId) => press(playerId, targetEId)
+
+const COMMANDS = {
+    "!ride": board, "!go": requestGo, "!view": nextView, "!fix": changeRotation, "!roll": changeRoll, "!debug": report,
+    "!exit": (playerId) => leave(playerId, true),
+    "!coaster": (playerId) => {
+        const busy = M.mode === "run" || M.mode === "count"
+        if (!busy) beginBuild()
+        reply(playerId, !busy)
+    },
 }
 
 onPlayerChat = (playerId, chatMessage) => {
-    const text = String(chatMessage).trim().toLowerCase()
-    if (text === "!ride") board(playerId)
-    else if (text === "!go") requestGo(playerId)
-    else if (text === "!view") nextView(playerId)
-    else if (text === "!exit") leave(playerId, true)
-    else if (text === "!fix") changeRotation(playerId)
-    else if (text === "!roll") changeRoll(playerId)
-    else if (text === "!coaster") {
-        if (M.mode === "run" || M.mode === "count") reply(playerId, false)
-        else {
-            beginBuild()
-            reply(playerId, true)
-        }
-    } else return
-    return false                            // コマンドはチャットに流さない
+    // 全角の「！」や大文字でも受け付ける
+    const text = String(chatMessage).trim().toLowerCase().replace(/^\uff01/, "!")
+    if (!Object.prototype.hasOwnProperty.call(COMMANDS, text)) return
+    M.todo.push([COMMANDS[text], playerId])     // 実行は次の tick。ここで長く処理すると打ち切られる
+    return false                                // コマンドはチャットに流さない
 }
 
 onPlayerLeave = (playerId) => {
-    leave(playerId, false)
+    leave(playerId, false, true)
+    M.todo = M.todo.filter((t) => t[1] !== playerId)
+    M.wantRide = M.wantRide.filter((id) => id !== playerId)
     delete lastClick[playerId]
 }
 
