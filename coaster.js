@@ -1,0 +1,1088 @@
+// ============================================================================
+//  ジェットコースター (Bloxd.io World Code)
+//
+//  乗り方  : 列車か [RIDE] を右クリック、または !ride。数秒後に自動で発車する (定員 6 人)
+//  コマンド: !ride (乗る)  !go (すぐ発車)  !view (視点の切替)  !exit (降りる)
+//            !coaster (作り直し)
+//            !fix  (レールがばらばらに見えるとき。向きの計算方法を順に切り替える)
+//            !roll (宙返りで画面の傾きが変なとき。正 -> 逆 -> なし の順に切り替える)
+//
+//  物理    : 列車は 75 ブロックの高さから、重力・空気抵抗・摩擦だけで走る。
+//            外から押すのは 乗り場の送り出し・巻き上げ・ロケット加速・ブレーキ だけ。
+//  注意    : ワールドのブロックは一切変更しない (すべてメッシュ)。
+// ============================================================================
+
+const CFG = {
+    origin: [0, 10, 40],    // 乗り場の基準点 (y は地面の高さ)。装置は x -130〜+137, z -5〜+77, 高さ 76 に広がる
+    autoBuild: true,        // ワールド開始時に自動で作る
+    waitSec: 6,             // 最初の人が乗ってから発車するまで
+    view: "car",            // 最初の視点。car = 車載 / chase = 列車を追う / free = 自分のカメラ
+    fov: 85, fovFast: 105,  // 車載カメラの視野角 (ふだん / 落下と加速の後)。酔いやすい人は両方 80 に
+    shake: 1,               // 画面の揺れ (0 = なし)
+    roll: 1,                // 画面の傾き (1 / -1 / 0)
+    rollDelay: 2,           // 傾きを遅らせる tick 数。列車の表示の遅れと合わせる
+    rotMode: 0,             // レールの向きの計算方法 (0〜3)。!fix で切り替わる
+    music: "Epic1",         // 乗車中の曲 (null = 変えない)
+    segments: 125,          // レールの分割数 (メッシュはこの 2 倍。上限はワールド全体で 400)
+    lamps: 70,              // レールの下の光の数 (遠くからもコースの形が見える。流れて速さも感じる)
+    hideDist: 260,
+
+    // 物理
+    airDrag: 0.0011, friction: 0.012,
+    liftSpeed: 10,          // 巻き上げの速さ
+    holdSec: 1.8,           // 頂上の崖っぷちで止まる時間
+    launchSpeed: 39, launchPower: 14,
+}
+
+const G = 9.8
+const DEG = Math.PI / 180
+const STEP = 1 / 60
+const CARS = 3, CAR_GAP = 3.2, SEATS = 2
+const TAG = "[コースター] "
+const DB_KEY = "coaster_state", DB_SET = "coaster_settings"
+
+const COL = {
+    red: [255, 50, 50], white: [245, 246, 250], gold: [255, 200, 40], orange: [255, 130, 30],
+    cyan: [40, 220, 240], blue: [50, 110, 255], purple: [185, 80, 255], pink: [255, 70, 180],
+    green: [50, 220, 110], gray: [120, 128, 145], dark: [35, 40, 55], yellow: [255, 235, 60],
+}
+// 区間ごとのレールの色 (2 色を交互に並べると、流れる縞で速さが伝わる)
+const PAINT = {
+    station: ["gray", "white"], lift: ["gray", "yellow"], crest: ["yellow", "white"], edge: ["red", "yellow"],
+    drop: ["red", "white"], loop: ["orange", "gold"], hill: ["cyan", "white"], turn: ["blue", "cyan"],
+    launch: ["pink", "yellow"], roll: ["purple", "pink"], helix: ["green", "yellow"], hops: ["cyan", "white"],
+    brake: ["gray", "red"], home: ["gray", "white"],
+}
+
+// ---------------------------------------------------------------- 状態
+const M = {
+    mode: "none",           // none / building / ready / count / run
+    parts: [], P: {}, trash: [], trashWait: 0,
+    buildIndex: 0, buildFails: 0, wantBuild: CFG.autoBuild, cleaned: false,
+    rot: CFG.rotMode, roll: CFG.roll,
+    riders: {},             // プレイヤー ID -> { car, seat, view, saved, rollSent }
+    count: 0, ticks: 0,
+    resend: null,           // !fix の後、向きを送り直している途中の番号
+}
+let T = null                // コースの形
+let R = null                // 列車の状態
+const lastClick = {}, warned = {}
+
+// ============================================================================
+//  API 呼び出し (すべてここを通して try / catch で保護する)
+// ============================================================================
+function call(name, ...args) {
+    try {
+        return api[name](...args)
+    } catch (e) {
+        if (!warned[name]) {
+            warned[name] = true
+            try { console.log(TAG + "API error " + name + ": " + e) } catch (e2) { /* 何もしない */ }
+        }
+        return undefined
+    }
+}
+
+const players = () => call("getPlayerIds") || []
+const riderIds = () => Object.keys(M.riders)
+
+function say(playerId, text, color) {
+    if (playerId) call("sendMessage", playerId, TAG + text, { color: color || "#ffffff" })
+    else call("broadcastMessage", TAG + text, { color: color || "#ffffff" })
+}
+
+function world(p) {
+    return [CFG.origin[0] + p[0], CFG.origin[1] + p[1], CFG.origin[2] + p[2]]
+}
+
+// 乗っている人には距離に関係なく、周りの人には列車の位置から聞こえる
+function sound(name, volume, rate) {
+    const v = clamp(volume, 0, 1), r = clamp(rate, 0.5, 4)
+    const pos = { playerIdOrPos: world(along(T.p, R.s)), maxHearDist: 90, refDistance: 12 }
+    for (const id of players()) {
+        if (M.riders[id]) call("playSound", id, name, v, r)
+        else call("playSound", id, name, v, r, pos)
+    }
+}
+
+function banner(text, ms) {
+    for (const id of riderIds()) call("queueMiddleTextUpper", id, text, ms)
+}
+
+// ============================================================================
+//  数学の補助
+// ============================================================================
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v))
+const ease = (t) => 0.5 - 0.5 * Math.cos(Math.PI * clamp(t, 0, 1))
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2])
+const lerp = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+const unit = (a) => {
+    const l = Math.hypot(a[0], a[1], a[2]) || 1
+    return [a[0] / l, a[1] / l, a[2] / l]
+}
+// p から a を u だけ, b を v だけ, c を w だけ進んだ点
+const move = (p, a, u, b, v, c, w) => [0, 1, 2].map((i) => p[i] + a[i] * u + b[i] * v + (c ? c[i] * w : 0))
+
+// ============================================================================
+//  コースの形 (x=東, y=上, z=北。CFG.origin からの相対座標)
+// ============================================================================
+// 制御点を順に並べ、なめらかな閉曲線 (3 次 B スプライン) で結ぶ。u は座席から見た「上」の向き
+function layout() {
+    const c = [], tags = {}
+    const pt = (x, y, z, ux, uy, uz) => c.push({ p: [x, y, z], u: ux === undefined ? [0, 1, 0] : [ux, uy, uz] })
+    const tag = (name) => { tags[name] = c.length }
+    // 水平な円弧。(cx,cz) を中心に角度 a0 から a1 (度) まで。y(k) は高さ、bank は内側への傾き (度)
+    const arc = (cx, cz, r, a0, a1, n, y, bank) => {
+        for (let i = 0; i <= n; i++) {
+            const k = i / n, a = (a0 + (a1 - a0) * k) * DEG
+            const b = bank * Math.min(1, 0.35 + 2.6 * Math.min(k, 1 - k)) * DEG
+            const rr = typeof r === "function" ? r(k) : r
+            pt(cx + rr * Math.cos(a), y(k), cz + rr * Math.sin(a), -Math.cos(a) * Math.sin(b), Math.cos(b), -Math.sin(a) * Math.sin(b))
+        }
+    }
+
+    // --- 乗り場 -> 巻き上げ坂 (高さ 75) ---
+    tag("station")
+    for (const x of [-34, -24, -14, -4]) pt(x, 1.2, 0)
+    tag("lift")
+    pt(5, 1.6, 0); pt(14, 6, 0)
+    for (let i = 1; i <= 5; i++) pt(14 + i * 14, 6 + i * 11.7, 0)
+    pt(93, 71.5, 0); tag("crest"); pt(101, 74.6, 0)
+    arc(108, 9, 9, -80, 80, 5, () => 75, 18)
+    // --- 崖っぷちで一時停止 -> 80 度の落下 ---
+    tag("edge")
+    pt(103, 75, 18); pt(98, 74.4, 18)
+    tag("drop")
+    pt(93.6, 70.5, 18); pt(90.6, 62, 18); pt(88.4, 51, 18); pt(86.2, 40, 18); pt(83.4, 29, 18)
+    pt(78.6, 18.5, 18); pt(70.5, 9.5, 18); pt(59.5, 4, 18); pt(48, 2.6, 18)
+    // --- 斜めに倒した巨大ループ (上で小さく下で大きい、しずく形) ---
+    tag("loop")
+    {
+        const tilt = 22 * DEG, top = 13, bottom = 33, shift = 8, n = 20
+        let X = 0, Y = 0
+        for (let i = 0; i <= n; i++) {
+            const f = i / n * 2 * Math.PI
+            const x = 38 - X, y = 3 + Y * Math.cos(tilt), z = 18 + Y * Math.sin(tilt) + shift * ease(i / n)
+            pt(x, y, z, Math.sin(f), Math.cos(f) * Math.cos(tilt), Math.cos(f) * Math.sin(tilt))
+            for (let k = 0; k < 40; k++) {
+                const g = f + (k + 0.5) / 40 * 2 * Math.PI / n
+                const ds = (top + (bottom - top) * (1 + Math.cos(g)) / 2) * 2 * Math.PI / n / 40
+                X += Math.cos(g) * ds
+                Y += Math.sin(g) * ds
+            }
+        }
+    }
+    // --- 体が浮く大きな丘 ---
+    tag("hill")
+    for (const [x, y] of [[-4, 3.4], [-16, 8], [-27, 18], [-37, 28.5], [-48, 34], [-59, 29], [-69, 20.5], [-79, 12], [-89, 6.5]]) pt(x, y, 26)
+    // --- 横倒しの急旋回 ---
+    tag("turn")
+    arc(-104, 50, 24, -85, -275, 8, (k) => 4 + 17 * Math.sin(Math.PI * k), 82)
+    // --- ロケット加速 (光のゲート) ---
+    tag("launch")
+    for (const x of [-90, -76, -62, -48, -34, -20]) pt(x, 3, 74)
+    // --- 空中で 1 回転する丘 ---
+    tag("roll")
+    {
+        const n = 10
+        for (let i = 0; i <= n; i++) {
+            const k = i / n, f = 2 * Math.PI * ease((k - 0.12) / 0.76)
+            pt(-6 + 106 * k, 3 + 26 * Math.pow(Math.sin(Math.PI * k), 2), 74, 0, Math.cos(f), Math.sin(f))
+        }
+    }
+    // --- らせん ---
+    tag("helix")
+    arc(110, 48, (k) => 26 - 8 * ease(k * 1.3 - 0.2), 85, -450, 18, (k) => 4 + 30 * Math.sin(Math.PI * clamp(k * 1.05, 0, 1)) * (1 - 0.15 * k), 62)
+    // --- 連続の小さな丘 -> ブレーキ ---
+    tag("hops")
+    pt(95, 7, 29.5); pt(84, 8, 28.5); pt(73, 11.5, 26); pt(62, 13, 21); pt(51, 10, 15); pt(40, 5, 11)
+    pt(30, 3, 9); pt(20, 6.5, 9); pt(10, 8.5, 9); pt(0, 5.5, 9); pt(-9, 3, 9); pt(-17, 5, 9); pt(-25, 6, 9); pt(-33, 4, 9)
+    tag("brake")
+    for (const x of [-42, -52, -62, -70]) pt(x, 2, 9)
+    arc(-76, 4.5, 4.5, 80, 280, 5, () => 1.6, 10)
+    tag("home")
+    for (const x of [-68, -56, -45]) pt(x, 1.2, 0)
+    return { c, tags }
+}
+
+// 曲線を DS ごとの点に直す。T.p 位置, T.f 進行方向, T.u 上, T.k 曲がり具合 (1/半径 のベクトル)
+function buildTrack() {
+    const { c, tags } = layout()
+    const n = c.length, SUB = 16
+    const dense = []
+    for (let i = 0; i < n; i++) {
+        const q = [c[(i + n - 1) % n], c[i], c[(i + 1) % n], c[(i + 2) % n]]
+        for (let j = 0; j < SUB; j++) {
+            const t = j / SUB
+            const w = [(1 - t) ** 3 / 6, (3 * t ** 3 - 6 * t * t + 4) / 6, (-3 * t ** 3 + 3 * t * t + 3 * t + 1) / 6, t ** 3 / 6]
+            const mix = (key) => [0, 1, 2].map((a) => w[0] * q[0][key][a] + w[1] * q[1][key][a] + w[2] * q[2][key][a] + w[3] * q[3][key][a])
+            dense.push({ p: mix("p"), u: mix("u"), s: 0 })
+        }
+    }
+    let len = 0
+    for (let i = 0; i < dense.length; i++) {
+        dense[i].s = len
+        len += dist(dense[i].p, dense[(i + 1) % dense.length].p)
+    }
+    const N = Math.round(len), ds = len / N
+    const T = { len, N, ds, p: [], f: [], u: [], k: [], at: {} }
+    for (let i = 0, j = 0; i < N; i++) {
+        const s = i * ds
+        while (j + 1 < dense.length && dense[j + 1].s <= s) j++
+        const a = dense[j], b = dense[(j + 1) % dense.length]
+        const t = (s - a.s) / ((j + 1 < dense.length ? b.s : len) - a.s)
+        T.p.push(lerp(a.p, b.p, t))
+        T.u.push(lerp(a.u, b.u, t))
+    }
+    for (let i = 0; i < N; i++) T.f.push(unit(sub(T.p[(i + 1) % N], T.p[(i + N - 1) % N])))
+    for (let i = 0; i < N; i++) {
+        const f = T.f[i], u = T.u[i], d = dot(u, f)
+        T.u[i] = unit([u[0] - f[0] * d, u[1] - f[1] * d, u[2] - f[2] * d])
+        const g = sub(T.f[(i + 2) % N], T.f[(i + N - 2) % N])
+        T.k.push([g[0] / 4 / ds, g[1] / 4 / ds, g[2] / 4 / ds])
+    }
+    for (const name in tags) T.at[name] = dense[tags[name] * SUB].s
+    return T
+}
+
+// 距離 s の地点の値 (間は直線で補う)
+function along(list, s) {
+    const x = ((s / T.ds) % T.N + T.N) % T.N, i = Math.floor(x)
+    return lerp(list[i % T.N], list[(i + 1) % T.N], x - i)
+}
+
+// 距離 s でのレールの姿勢。r は進行方向に向かって右
+function frame(s) {
+    const f = unit(along(T.f, s)), u = unit(along(T.u, s))
+    return { p: along(T.p, s), f, u, r: unit(cross(u, f)) }
+}
+
+// ============================================================================
+//  走行の物理 (列車はレールに沿って動く質点。重力・空気抵抗・摩擦で速さが決まる)
+// ============================================================================
+function slope(s) {
+    let y = 0
+    for (let i = 0; i < CARS; i++) y += along(T.f, s - i * CAR_GAP)[1]
+    return y / CARS
+}
+
+function within(s, a, b) {
+    return s >= T.at[a] && s < T.at[b]
+}
+
+function stepTrain(dt) {
+    const s = R.s, k = along(T.k, s)
+    const press = Math.hypot(k[0] * R.v * R.v, k[1] * R.v * R.v + G, k[2] * R.v * R.v)   // 車輪がレールを押す強さ
+    let a = -G * slope(s) - CFG.airDrag * R.v * R.v - CFG.friction * press
+    R.power = ""
+    const goal = T.len + T.stop                // 1 周して乗り場へ戻る地点
+    if (s >= goal - 14) {
+        const d = goal - s
+        a = d > 0.02 ? -R.v * R.v / (2 * d) : -30
+        if (R.v < 3 && d > 3) a = 3 - R.v
+        if (d <= 0.05 || R.v <= 0) { R.v = 0; R.s = goal; R.done = true; return }
+    } else if (s < T.at.lift + 6) {
+        R.power = "drive"
+        a = R.v < 6 ? 3 : 0
+    } else if (within(s, "lift", "crest")) {
+        R.power = "chain"
+        if (R.v < CFG.liftSpeed) a = Math.min(5, (CFG.liftSpeed - R.v) * 6)
+    } else if (within(s, "crest", "edge")) {
+        a = clamp((5 - R.v) * 2, -8, 4)
+    } else if (within(s, "edge", "drop") && R.hold < CFG.holdSec) {
+        R.power = "hold"
+        const near = s > T.at.drop - 2.5
+        if (near) R.hold += dt
+        a = clamp(((near ? 0.5 : 4) - R.v) * 6, -9, 4)
+    } else if (within(s, "launch", "roll")) {
+        R.power = "launch"
+        if (R.v < CFG.launchSpeed) a = CFG.launchPower
+    } else if (s >= T.at.brake) {
+        a = clamp((8 - R.v) * 3, -14, 4)
+    }
+    R.v = Math.max(0, R.v + a * dt)
+    R.s += R.v * dt
+}
+
+// ============================================================================
+//  パーツ (レールも車体も「2 点を結ぶ棒」だけで作る。ひねりは左右の棒の位置で表す)
+// ============================================================================
+function addPart(key, w, h, d, color, opt) {
+    const part = {
+        key, w, h, d, color, glow: 0.4, x: 0, y: 0, z: 0, ry: 0, rz: 0, dir: null,
+        id: null, name: undefined, prompt: null, optional: false,
+        block: null, sx: NaN, sy: NaN, sz: NaN, sry: NaN, srz: NaN,
+    }
+    if (opt) Object.assign(part, opt)
+    M.parts.push(part)
+    M.P[key] = part
+    return part
+}
+
+// 棒の向き dir から、回転 (y 軸, z 軸) を決める。前回に近い方の表し方を選び、表示が急に回らないようにする
+function aimRod(part, dir) {
+    const [x, y, z] = dir
+    let a, b
+    if (M.rot < 2) {                                    // z 軸 -> y 軸 の順に回る場合
+        a = Math.atan2(-z, x)
+        b = Math.asin(clamp(y, -1, 1))
+    } else {                                            // y 軸 -> z 軸 の順に回る場合
+        a = Math.asin(clamp(-z, -1, 1))
+        b = Math.atan2(y, x)
+    }
+    const near = (v, base) => v + 2 * Math.PI * Math.round((base - v) / (2 * Math.PI))
+    const alt = M.rot < 2 ? [a + Math.PI, Math.PI - b] : [Math.PI - a, b + Math.PI]
+    const c1 = [near(a, part.ry), near(b, part.rz)], c2 = [near(alt[0], part.ry), near(alt[1], part.rz)]
+    const far = (c) => Math.abs(c[0] - part.ry) + Math.abs(c[1] - part.rz)
+    const best = part.dir && far(c2) < far(c1) ? c2 : c1
+    part.ry = best[0]
+    part.rz = best[1]
+    part.dir = dir
+}
+
+function setRod(part, p, q) {
+    part.x = (p[0] + q[0]) / 2
+    part.y = (p[1] + q[1]) / 2
+    part.z = (p[2] + q[2]) / 2
+    aimRod(part, unit(sub(q, p)))
+}
+
+function addRod(key, p, q, size, color, opt) {
+    const part = addPart(key, dist(p, q) + size * 0.5, size, size, color, opt)
+    setRod(part, p, q)
+    return part
+}
+
+function sectionAt(s) {
+    let best = "station"
+    for (const name in T.at) if (T.at[name] <= s + 0.01 && T.at[name] >= T.at[best]) best = name
+    return best
+}
+
+const GAUGE = 0.5           // 線路の中心から左右のレールまで
+
+// 曲がりやひねりの強い所ほど細かく、直線は長く分割する
+function railNodes() {
+    const cost = [0]
+    for (let i = 0; i < T.N; i++) {
+        const j = (i + 1) % T.N
+        const twist = Math.acos(clamp(dot(T.u[i], T.u[j]), -1, 1)), bend = Math.hypot(...T.k[i])
+        cost.push(cost[i] + T.ds * (0.05 + Math.sqrt(bend)) + twist)
+    }
+    const nodes = []
+    for (let n = 0, i = 0; n < CFG.segments; n++) {
+        const want = cost[T.N] * n / CFG.segments
+        while (cost[i + 1] < want) i++
+        nodes.push((i + (want - cost[i]) / (cost[i + 1] - cost[i])) * T.ds)
+    }
+    return nodes
+}
+
+function defineParts() {
+    M.parts = []
+    M.P = {}
+    const ground = (h) => -0.02 + h / 2
+
+    // --- カメラ用の目印 (ごく小さく、目には見えない)。目の位置と、見る先の 2 つで 1 組 ---
+    for (let i = 0; i <= CARS; i++) {
+        addPart("eye" + i, 0.01, 0.01, 0.01, COL.dark)
+        addPart("aim" + i, 0.01, 0.01, 0.01, COL.dark)
+    }
+    // --- 列車 ---
+    for (let i = 0; i < CARS; i++) {
+        const body = i ? COL.blue : COL.red, seat = { prompt: "RIDE", glow: 0.5 }
+        addPart("bodyL" + i, 2.5, 0.36, 0.36, body, seat)
+        addPart("bodyM" + i, i ? 2.4 : 3, 0.4, 0.4, i ? COL.white : COL.gold, seat)
+        addPart("bodyR" + i, 2.5, 0.36, 0.36, body, seat)
+        addPart("back" + i, 1.3, 0.42, 0.42, COL.dark, seat)
+        addPart("bar" + i, 1.2, 0.09, 0.09, COL.yellow, { glow: 0.8 })
+    }
+    // --- 操作ボタン ---
+    const b = T.p[Math.floor(T.stop / T.ds)]
+    addPart("btnRide", 1.8, 1.2, 0.4, COL.green, { x: b[0] - 1.5, y: ground(1.2), z: -4, name: "[RIDE]", prompt: "RIDE", glow: 0.6 })
+    addPart("btnGo", 1.8, 1.2, 0.4, COL.orange, { x: b[0] + 1.5, y: ground(1.2), z: -4, name: "[GO]", prompt: "GO", glow: 0.6 })
+
+    // --- レール ---
+    const nodes = railNodes(), ends = nodes.map((s, i) => {
+        const o = frame(s), n = nodes.length
+        // 直線の棒で曲線を結ぶと内側へずれるので、継ぎ目を少し外側へ出してずれを半分にする
+        const gap = Math.min((i + 1 < n ? nodes[i + 1] : nodes[0] + T.len) - s, s - (i ? nodes[i - 1] : nodes[n - 1] - T.len))
+        const c = move(o.p, along(T.k, s), -gap * gap / 16, o.u, 0)
+        return [move(c, o.r, -GAUGE, o.u, 0), move(c, o.r, GAUGE, o.u, 0)]
+    })
+    for (let i = 0; i < nodes.length; i++) {
+        const next = ends[(i + 1) % nodes.length], paint = PAINT[sectionAt(nodes[i])][i % 2]
+        addRod("railL" + i, ends[i][0], next[0], 0.18, COL[paint], { glow: 0.55 })
+        addRod("railR" + i, ends[i][1], next[1], 0.18, COL[paint], { glow: 0.55 })
+    }
+    // --- ロケット加速のゲート ---
+    const rainbow = [COL.red, COL.orange, COL.yellow, COL.green, COL.cyan]
+    for (let i = 0; i < 5; i++) {
+        const p = along(T.p, T.at.launch + 6 + i * 15), opt = { glow: 0.9, optional: true }
+        for (const side of [-1, 1]) {
+            addPart("gate" + i + (side < 0 ? "L" : "R"), 0.4, p[1] + 3.4, 0.4, rainbow[i],
+                { x: p[0], y: ground(p[1] + 3.4), z: p[2] + side * 2.1, ...opt })
+        }
+        addPart("gate" + i + "T", 0.4, 0.4, 4.6, rainbow[i], { x: p[0], y: p[1] + 3.5, z: p[2], ...opt })
+    }
+    // --- トンネル (落下の底と、終盤の小さな丘)。入口は光る枠 ---
+    const tunnel = (key, x1, x2, z, h, half, color) => {
+        const len = Math.abs(x1 - x2), x = (x1 + x2) / 2, wall = { glow: 0.12, optional: true }, lit = { glow: 0.95, optional: true }
+        for (const side of [-1, 1]) {
+            addPart(key + "W" + side, len, h, 0.4, COL.dark, { x, y: ground(h), z: z + side * half, ...wall })
+            addPart(key + "F" + side, 0.7, h, 0.7, color, { x: x1, y: ground(h), z: z + side * half, ...lit })
+        }
+        addPart(key + "R", len, 0.4, half * 2 + 0.4, COL.dark, { x, y: h, z, ...wall })
+        addPart(key + "T", 0.7, 0.7, half * 2 + 0.7, color, { x: x1, y: h, z, ...lit })
+    }
+    tunnel("tunnelA", 60, 45, 18, 8.4, 2.3, COL.red)
+    tunnel("tunnelB", 22, -4, 9, 13, 2.6, COL.purple)
+    // --- レールの下の光 ---
+    const neon = ["Yellow Neon", "Cyan Neon", "Pink Neon", "Lime Neon"]
+    for (let i = 0; i < CFG.lamps; i++) {
+        const o = frame(T.len * i / CFG.lamps), q = move(o.p, o.u, -0.45, o.r, 0)
+        addPart("lamp" + i, 0.4, 0.4, 0.4, COL.white, { x: q[0], y: q[1], z: q[2], block: neon[i % 4], optional: true })
+    }
+    // --- 支柱 (真下に別のレールが通る所には立てない) ---
+    let count = 0
+    for (let s = T.at.lift + 14; s < T.at.brake && count < 22; s += 13) {
+        const i = Math.floor(s / T.ds), p = T.p[i], h = p[1] - 0.25
+        if (h < 5 || T.u[i][1] < 0.75) continue
+        let clear = true
+        for (let j = 0; j < T.N && clear; j++) {
+            const q = T.p[j], away = Math.abs(j - i) * T.ds
+            if (Math.min(away, T.len - away) > 4 && q[1] < p[1] && Math.hypot(q[0] - p[0], q[2] - p[2]) < 2.6) clear = false
+        }
+        if (!clear) continue
+        addPart("post" + count++, 0.5, h, 0.5, COL.gray, { x: p[0], y: h / 2, z: p[2], glow: 0.25, optional: true })
+        s += 14
+    }
+}
+
+// ============================================================================
+//  列車とカメラの姿勢
+// ============================================================================
+function poseTrain() {
+    const P = M.P
+    for (let i = 0; i < CARS; i++) {
+        const s = R.s - i * CAR_GAP, o = frame(s), { p, f, u, r } = o
+        const bar = (part, side, up, len, ahead) => {
+            const c = move(p, r, side, u, up, f, ahead || 0)
+            setRod(part, move(c, f, -len / 2, u, 0), move(c, f, len / 2, u, 0))
+        }
+        const beam = (part, up, ahead, half) => {
+            const c = move(p, u, up, f, ahead)
+            setRod(part, move(c, r, -half, u, 0), move(c, r, half, u, 0))
+        }
+        bar(P["bodyL" + i], -0.5, 0.42, 2.5)
+        bar(P["bodyM" + i], 0, 0.36, 2.4, i ? 0 : 0.3)
+        bar(P["bodyR" + i], 0.5, 0.42, 2.5)
+        beam(P["back" + i], 0.85, -0.85, 0.65)
+        beam(P["bar" + i], 0.72, 0.75, 0.6)
+
+        // 目は座席の上、見る先は少し先の線路の上 (カーブを自然に先読みする)
+        const eye = move(p, u, 1.35, f, -0.25), ahead = frame(s + 9)
+        const aim = move(ahead.p, ahead.u, 1.2, ahead.f, 0)
+        place(P["eye" + i], eye)
+        place(P["aim" + i], aim)
+
+        // 画面の傾き: 視線に対して、座席の「上」が真上からどれだけ右へ倒れているか
+        const d = unit(sub(aim, eye)), right = unit(cross([0, 1, 0], d)), up = cross(d, right)
+        const raw = Math.atan2(dot(u, right), dot(u, up)), old = R.roll[i]
+        R.roll[i] = raw + 2 * Math.PI * Math.round((old - raw) / (2 * Math.PI))
+    }
+    // 列車を追うカメラ。向きをゆっくり追わせるので、宙返りでも画面が回らない
+    const o = frame(R.s - CAR_GAP)
+    const flat = Math.hypot(o.f[0], o.f[2])
+    if (flat > 0.3 && o.u[1] > 0) R.chase = unit(lerp(R.chase, [o.f[0] / flat, 0, o.f[2] / flat], 0.06))
+    const back = 11 + R.v * 0.12
+    const want = [o.p[0] - R.chase[0] * back, Math.max(1.5, o.p[1] + 4.5), o.p[2] - R.chase[2] * back]
+    place(P["eye" + CARS], want)
+    place(P["aim" + CARS], move(o.p, o.u, 0.8, o.f, 0))
+}
+
+function place(part, p) {
+    part.x = p[0]
+    part.y = p[1]
+    part.z = p[2]
+}
+
+// ============================================================================
+//  メッシュの生成と削除
+// ============================================================================
+function createMesh(part) {
+    if (part.block) {
+        return call("attemptCreateMeshEntity", "BloxdBlock",
+            { blockName: part.block, size: [part.w, part.h, part.d], hideDist: CFG.hideDist })
+    }
+    return call("attemptCreateMeshEntity", "Box", {
+        width: part.w, height: part.h, depth: part.d,
+        diffuseColor: part.color,
+        emissiveColor: part.color.map((v) => Math.round(v * part.glow)),
+        meshOffset: [0, 0, 0],
+        hideDist: CFG.hideDist,
+    }, part.name)
+}
+
+// 動いたパーツだけ位置と回転を送る
+function sendPose(part) {
+    if (part.id === null) return
+    if (part.x !== part.sx || part.y !== part.sy || part.z !== part.sz) {
+        call("setPosition", part.id, ...world([part.x, part.y, part.z]))
+        part.sx = part.x
+        part.sy = part.y
+        part.sz = part.z
+    }
+    if (part.dir && (part.ry !== part.sry || part.rz !== part.srz)) {
+        // z 軸の回転は、ゲーム内では数学の向きと逆 (実機の画面で確認済み)
+        call("setEntityRotation", part.id, 0, M.rot % 2 ? -part.ry : part.ry, -part.rz)
+        part.sry = part.ry
+        part.srz = part.rz
+    }
+}
+
+function removeMesh(id) {
+    if (call("deleteMeshEntity", id) !== true) M.trash.push({ id, tries: 0 })
+}
+
+function destroyAll() {
+    for (const id of riderIds()) leave(id, false)
+    for (const part of M.parts) {
+        if (part.id !== null) removeMesh(part.id)
+        part.id = null
+    }
+    M.parts = []
+    M.P = {}
+    M.mode = "none"
+    if (M.cleaned) call("deleteLobbyDbValue", DB_KEY)
+}
+
+// 削除に失敗した ID を 0.5 秒おきに 5 回まで再試行する
+function retryTrash(ms) {
+    if (!M.trash.length) return
+    M.trashWait += ms
+    if (M.trashWait < 500) return
+    M.trashWait = 0
+    M.trash = M.trash.filter((t) => call("deleteMeshEntity", t.id) !== true && ++t.tries < 5)
+}
+
+// メッシュの ID と乗客の元の設定を保存し、走行中にコードを保存し直しても後始末できるようにする
+function saveState() {
+    const riders = {}
+    for (const id of riderIds()) riders[id] = M.riders[id].saved
+    const ids = M.parts.filter((p) => p.id !== null).map((p) => p.id)
+    call("setLobbyDbValue", DB_KEY, JSON.stringify({ o: CFG.origin, ids, riders }))
+}
+
+function cleanLeftovers() {
+    M.cleaned = true
+    const raw = call("getLobbyDbValue", DB_KEY)
+    if (typeof raw !== "string") return
+    try {
+        const old = JSON.parse(raw), here = players()
+        for (const id of old.ids) {
+            // ID が別の物に使い回されていないよう、装置の範囲内にある物だけ消す
+            const p = call("getPosition", id)
+            if (p && Math.abs(p[0] - old.o[0]) < 160 && Math.abs(p[1] - old.o[1] - 40) < 60 && Math.abs(p[2] - old.o[2] - 37) < 70) {
+                call("deleteMeshEntity", id)
+            }
+        }
+        for (const id in old.riders) if (here.includes(id)) restore(id, old.riders[id], true)
+    } catch (e) { /* 壊れた値は捨てる */ }
+    call("deleteLobbyDbValue", DB_KEY)
+}
+
+function loadSettings() {
+    const raw = call("getLobbyDbValue", DB_SET)
+    if (typeof raw !== "string") return
+    try {
+        const v = JSON.parse(raw)
+        if ([0, 1, 2, 3].includes(v.rot)) M.rot = v.rot
+        if ([1, 0, -1].includes(v.roll)) M.roll = v.roll
+    } catch (e) { /* 壊れた値は捨てる */ }
+}
+
+function newRun() {
+    R = {
+        s: T.stop, v: 0, hold: 0, power: "", done: false, acc: 0, t: 0, doneMs: 0,
+        g: 1, topV: 0, topG: 1, section: "station", clank: 0, windMs: 0, gate: 0, screamed: false,
+        chase: [1, 0, 0], roll: [0, 0, 0], rollLog: [],
+    }
+}
+
+function beginBuild() {
+    if (!M.cleaned) {
+        cleanLeftovers()
+        loadSettings()
+    }
+    destroyAll()
+    if (!T) {
+        T = buildTrack()
+        T.stop = T.at.station + 24
+    }
+    newRun()
+    defineParts()
+    poseTrain()
+    M.buildIndex = 0
+    M.buildFails = 0
+    M.wantBuild = false
+    M.mode = "building"
+    stepBuild()
+}
+
+// 処理時間の上限に近づいたら中断し、続きは次の tick で作る
+function stepBuild() {
+    while (M.buildIndex < M.parts.length) {
+        if (call("isNearInterrupt") === true) return
+        const part = M.parts[M.buildIndex]
+        const id = createMesh(part)
+        if (id === null || id === undefined) {
+            if (part.optional) { M.buildIndex++; continue }     // 飾りは作れなくても走れる
+            if (++M.buildFails > 60) {
+                destroyAll()
+                say(null, "メッシュの上限に達したためコースを作れませんでした。他のメッシュを減らして !coaster を実行してください", "#ff6060")
+            }
+            return
+        }
+        part.id = id
+        sendPose(part)
+        if (part.prompt) {
+            call("setTargetedPlayerSettingForEveryone", id, "interactable", true, true)
+            call("setTargetedPlayerSettingForEveryone", id, "interactionPrompt", part.prompt, true)
+        }
+        M.buildIndex++
+    }
+    M.mode = "ready"
+    saveState()
+}
+
+function chunkReady() {
+    return call("getBlock", ...CFG.origin.map(Math.floor)) !== "Unloaded"
+}
+
+// ============================================================================
+//  乗り降り
+// ============================================================================
+// 乗車中だけ変える設定。降りるときに元の値へ戻す
+const RIDE_OPTIONS = {
+    gravityMultiplier: 0, speedMultiplier: 0, jumpAmount: 0, canCrouch: false, invincible: true,
+    movementBasedFovScale: 0, cameraRoll: 0, cameraRollTransitionMs: 60, RightInfoText: "",
+}
+
+function board(playerId) {
+    if (M.riders[playerId]) { say(playerId, "乗車中です。!view で視点の切替、!exit で降ります", "#ffd23c"); return }
+    if (M.mode === "run") { say(playerId, "いま走行中です。列車が戻るまでお待ちください", "#ffd23c"); return }
+    if (M.mode !== "ready" && M.mode !== "count") {
+        if (M.mode === "none") requestBuild(playerId)
+        say(playerId, "コースを準備しています。できあがったら、もう一度 !ride を実行してください", "#ffd23c")
+        return
+    }
+    let car = -1, seat = 0
+    for (let n = 0; n < CARS * SEATS && car < 0; n++) {         // 先頭の車両から順に座る
+        const c = Math.floor(n / SEATS), k = n % SEATS
+        if (!riderIds().some((id) => M.riders[id].car === c && M.riders[id].seat === k)) { car = c; seat = k }
+    }
+    if (car < 0) { say(playerId, "満員です。次の列車をお待ちください", "#ffd23c"); return }
+
+    const saved = { pos: call("getPosition", playerId) || null, opts: {} }
+    const options = { ...RIDE_OPTIONS }
+    if (CFG.music) options.music = CFG.music
+    for (const key in options) {
+        const v = call("getClientOption", playerId, key)
+        if (v !== undefined) saved.opts[key] = v
+    }
+    for (const key in options) call("setClientOption", playerId, key, options[key])
+    M.riders[playerId] = { car, seat, view: CFG.view, saved, rollSent: 0, fov: CFG.fov, viewWait: 600 }
+    call("setPlayerPose", playerId, "sitting")
+    for (const part of M.parts) {
+        if (part.prompt === "RIDE" && part.id !== null) call("setOtherEntitySetting", playerId, part.id, "interactable", false)
+    }
+    seatRider(playerId)
+    saveState()
+    sound("seatbeltClick", 1, 1)
+    say(playerId, (car + 1) + " 両目に乗りました。!view 視点の切替 / !go すぐ発車 / !exit 降りる", "#7dff9a")
+    if (M.mode === "ready") {
+        M.mode = "count"
+        M.count = CFG.waitSec
+        say(null, "まもなく発車します。乗る人は列車を右クリック、または !ride (残り " + (CARS * SEATS - 1) + " 席)", "#7dff9a")
+    }
+}
+
+// 乗る前の設定と場所へ戻す
+function restore(playerId, saved, goBack) {
+    call("setClientOption", playerId, "gameCamera", { mode: "default", blendInMs: 400 })
+    for (const key in RIDE_OPTIONS) {
+        if (key in saved.opts) call("setClientOption", playerId, key, saved.opts[key])
+        else call("setClientOptionToDefault", playerId, key)
+    }
+    if (CFG.music) {
+        if ("music" in saved.opts) call("setClientOption", playerId, "music", saved.opts.music)
+        else call("setClientOptionToDefault", playerId, "music")
+    }
+    call("setPlayerPose", playerId, "standing")
+    call("setOtherEntitySetting", playerId, playerId, "opacity", 1)
+    call("preventFallDamageNextGrounding", playerId)
+    call("setVelocity", playerId, 0, 0, 0)
+    if (goBack && saved.pos) call("setPosition", playerId, saved.pos[0], saved.pos[1], saved.pos[2])
+}
+
+function leave(playerId, tell) {
+    const rider = M.riders[playerId]
+    if (!rider) return
+    delete M.riders[playerId]
+    restore(playerId, rider.saved, true)
+    for (const part of M.parts) {
+        if (part.prompt === "RIDE" && part.id !== null) call("setOtherEntitySetting", playerId, part.id, "interactable", true)
+    }
+    if (tell) say(playerId, "降りました", "#ffffff")
+    if (M.mode === "count" && !riderIds().length) M.mode = "ready"
+    if (M.mode !== "none") saveState()
+}
+
+// 乗った直後は列車がまだ画面に届いていないことがあるため、少し待ってから視点を移す
+function carryRiders(ms) {
+    for (const id of riderIds()) {
+        const rider = M.riders[id]
+        seatRider(id)
+        if (rider.viewWait > 0 && (rider.viewWait -= ms) <= 0) setView(id, 500)
+    }
+}
+
+// 体を座席へ運ぶ (周りの景色が読み込まれ、他の人からも乗っている姿が見える)
+function seatRider(playerId) {
+    const rider = M.riders[playerId], o = frame(R.s - rider.car * CAR_GAP)
+    const p = move(o.p, o.u, 0.45, o.r, rider.seat ? 0.42 : -0.42, o.f, -0.4)
+    call("setPosition", playerId, ...world(p))
+    call("setVelocity", playerId, 0, 0, 0)
+}
+
+// カメラは列車と同じ「メッシュ」に固定する。通信の遅れがあっても、列車と視点がずれない
+function setView(playerId, blend) {
+    const rider = M.riders[playerId], n = rider.view === "chase" ? CARS : rider.car
+    const eye = M.P["eye" + n], aim = M.P["aim" + n]
+    if (rider.view === "free" || !eye || eye.id === null || aim.id === null) {
+        call("setClientOption", playerId, "gameCamera", { mode: "default", blendInMs: blend })
+    } else {
+        call("setClientOption", playerId, "gameCamera", {
+            mode: "follow", target: eye.id, offset: [0, 0, 0], lookAt: aim.id,
+            fov: rider.view === "chase" ? 80 : rider.fov,
+            playerLook: { maxYaw: 80, maxPitch: 40 }, blendInMs: blend,
+        })
+    }
+    call("setOtherEntitySetting", playerId, playerId, "opacity", rider.view === "car" ? 0 : 1)
+}
+
+function setFov(fov) {
+    for (const id of riderIds()) {
+        const rider = M.riders[id]
+        if (rider.fov === fov) continue
+        rider.fov = fov
+        if (rider.view === "car") setView(id, 700)
+    }
+}
+
+function nextView(playerId) {
+    const rider = M.riders[playerId]
+    if (!rider) { say(playerId, "視点の切替は乗車中に使えます", "#ffd23c"); return }
+    const views = ["car", "chase", "free"], label = { car: "車載カメラ", chase: "列車を追うカメラ", free: "自分のカメラ" }
+    rider.view = views[(views.indexOf(rider.view) + 1) % 3]
+    rider.viewWait = 0
+    setView(playerId, 400)
+    say(playerId, "視点: " + label[rider.view], "#ffffff")
+}
+
+// 画面の傾き。列車の表示の遅れに合わせて、少し前の値を送る
+function sendRoll() {
+    R.rollLog.push(R.roll.slice())
+    if (R.rollLog.length > CFG.rollDelay + 1) R.rollLog.shift()
+    for (const id of riderIds()) {
+        const rider = M.riders[id]
+        const want = rider.view === "car" ? R.rollLog[0][rider.car] * M.roll : 0
+        if (Math.abs(want - rider.rollSent) < 0.004) continue
+        call("setClientOption", id, "cameraRoll", want)
+        rider.rollSent = want
+    }
+}
+
+// ============================================================================
+//  演出 (音・揺れ・表示)
+// ============================================================================
+function shake(power, ms) {
+    if (CFG.shake <= 0) return
+    for (const id of riderIds()) call("shakePlayerCamera", id, clamp(power * CFG.shake, 0, 1), ms)
+}
+
+function sparks(p, preset) {
+    const q = world(p)
+    call("playParticleEffect", { presetId: preset, pos1: q, pos2: [q[0] + 0.5, q[1] + 0.5, q[2] + 0.5] }, null)
+}
+
+const FIREWORKS = ["red", "orange", "yellow", "green", "blue", "purple"]
+
+function enterSection(name) {
+    if (name === "lift") {
+        banner("巻き上げ開始", 1500)
+        sound("rpgMetalLatch", 1, 0.8)
+    } else if (name === "crest") {
+        sound("suspenseRiser", 1, 1)
+    } else if (name === "drop") {
+        setFov(CFG.fovFast)
+        banner("落下！", 900)
+        sound("cryptWhoosh", 1, 0.7)
+        sound("crowdCheer", 0.7, 1.15)
+        shake(0.6, 900)
+    } else if (name === "loop") {
+        shake(0.4, 700)
+        sound("cryptWhoosh", 1, 0.8)
+    } else if (name === "launch") {
+        banner("ロケット加速", 1100)
+        sound("rocketEngineLoop", 1, 1.2)
+        sound("cannonFire1", 0.8, 1)
+        shake(0.9, 1500)
+    } else if (name === "roll") {
+        sound("cryptWhoosh", 1, 1.1)
+    } else if (name === "brake") {
+        setFov(CFG.fov)
+        sound("tyreScreech", 0.7, 0.8)
+        shake(0.35, 700)
+    }
+}
+
+function effects(ms) {
+    const name = sectionAt(R.s % T.len)
+    if (name !== R.section && R.s < T.len) {
+        R.section = name
+        enterSection(name)
+    }
+    if (R.power === "hold" && !R.screamed) {
+        R.screamed = true
+        sound("rpgMetalClick", 1, 0.6)
+        banner("つかまって！", 1500)
+    }
+    if (R.power === "chain" && R.s - R.clank > 2.2) {           // 巻き上げの歯車の音
+        R.clank = R.s
+        sound("rpgMetalClick", 0.55, 0.75)
+    }
+    // 風の音と揺れは速さの 2 乗で強くなる
+    const wind = (R.v / 38) ** 2
+    R.windMs += ms
+    if (R.windMs >= 300) {
+        R.windMs = 0
+        if (R.v > 11) sound("cryptWhoosh", 0.12 + 0.55 * wind, 0.8 + R.v / 45)
+        shake(0.10 * wind + 0.035 * Math.max(0, R.g - 1.5), 380)
+    }
+    // 加速のゲートをくぐるたびに音が上がり、花火が散る
+    if (R.gate < 5 && R.s >= T.at.launch + 6 + R.gate * 15) {
+        const p = along(T.p, T.at.launch + 6 + R.gate * 15)
+        sound("game_start_countdown_01", 0.9, 0.9 + R.gate * 0.2)
+        for (const side of [-3, 3]) sparks([p[0] + 6, p[1] + 2, p[2] + side], FIREWORKS[R.gate] + "FirecrackerSmall")
+        R.gate++
+    }
+}
+
+function showMeter() {
+    const y = along(T.p, R.s)[1]
+    const text = "速さ " + Math.round(R.v * 3.6) + " km/h\n高さ " + Math.round(y) + " m\n重力 " + R.g.toFixed(1) + " G"
+    for (const id of riderIds()) call("setClientOption", id, "RightInfoText", text)
+}
+
+function finish() {
+    banner("おかえりなさい", 2500)
+    sound("crowdCheer", 1, 1)
+    sound("trumpetFlare", 0.9, 1)
+    const p = along(T.p, R.s)
+    for (const color of FIREWORKS) {
+        sparks([p[0] + (Math.random() - 0.5) * 16, p[1] + 5 + Math.random() * 6, p[2] + 6 + Math.random() * 5], color + "FirecrackerLarge")
+    }
+    say(null, "走行終了。最高速度 " + Math.round(R.topV * 3.6) + " km/h / 最大 " + R.topG.toFixed(1) + " G / " + Math.round(R.t) + " 秒", "#ffd23c")
+}
+
+// ============================================================================
+//  操作
+// ============================================================================
+function requestBuild(playerId) {
+    if (!chunkReady()) {
+        M.wantBuild = true
+        say(playerId, "コースの場所 (" + CFG.origin.join(", ") + ") がまだ読み込まれていません。近づくと作ります", "#ffd23c")
+        return
+    }
+    beginBuild()
+}
+
+function depart() {
+    newRun()
+    M.mode = "run"
+    banner("発車", 1200)
+    sound("game_start_countdown_final", 1, 1)
+    sound("whistle", 0.8, 1)
+}
+
+function requestGo(playerId) {
+    if (M.mode === "count") {
+        if (!M.riders[playerId]) say(playerId, "発車を早められるのは乗っている人だけです", "#ffd23c")
+        else if (M.count > 3.05) M.count = 3.05
+    } else if (M.mode === "run") {
+        say(playerId, "いま走行中です", "#ffd23c")
+    } else {
+        board(playerId)
+        if (M.riders[playerId] && M.count > 3.05) M.count = 3.05
+    }
+}
+
+function countDown(ms) {
+    const before = Math.ceil(M.count)
+    M.count -= ms / 1000
+    const now = Math.ceil(M.count)
+    if (M.count <= 0) { depart(); return }
+    if (now !== before && now <= 3) {
+        banner(String(now), 800)
+        sound("game_start_countdown_0" + (4 - now), 1, 1)
+    }
+}
+
+function saveSettings() {
+    call("setLobbyDbValue", DB_SET, JSON.stringify({ rot: M.rot, roll: M.roll }))
+}
+
+function changeRotation(playerId) {
+    M.rot = (M.rot + 1) % 4
+    for (const part of M.parts) {
+        if (!part.dir) continue
+        aimRod(part, part.dir)
+        part.sry = NaN                      // 向きを送り直す印
+    }
+    M.resend = 0
+    saveSettings()
+    say(playerId, "レールの向きの計算方法を " + (M.rot + 1) + " / 4 に変えました。まだばらばらなら、もう一度 !fix", "#ffd23c")
+}
+
+function changeRoll(playerId) {
+    M.roll = M.roll === 1 ? -1 : M.roll === -1 ? 0 : 1
+    saveSettings()
+    say(playerId, "画面の傾き: " + (M.roll === 1 ? "正" : M.roll === -1 ? "逆" : "なし"), "#ffd23c")
+}
+
+function sendTrain() {
+    poseTrain()
+    for (const part of M.parts) {
+        if (part.key === "btnRide") break           // ここより前が、動くパーツ (カメラの目印と列車)
+        sendPose(part)
+    }
+}
+
+// 今の体感の重力 (座席を押す向き)
+function feelG() {
+    const k = along(T.k, R.s), u = unit(along(T.u, R.s)), w = R.v * R.v / G
+    return (k[0] * w) * u[0] + (k[1] * w + 1) * u[1] + (k[2] * w) * u[2]
+}
+
+function runTick(ms) {
+    R.acc += ms / 1000
+    while (R.acc >= STEP - 1e-9 && !R.done) {
+        R.acc -= STEP
+        stepTrain(STEP)
+        R.t += STEP
+    }
+    if (!riderIds().length && !R.done) {            // 全員が降りたら乗り場へ戻す
+        newRun()
+        sendTrain()
+        M.mode = "ready"
+        return
+    }
+    R.g = R.done ? 1 : feelG()
+    R.topV = Math.max(R.topV, R.v)
+    R.topG = Math.max(R.topG, R.g)
+    sendTrain()
+    sendRoll()
+    carryRiders(ms)
+    if (!R.done) {
+        effects(ms)
+        if (M.ticks % 5 === 0) showMeter()
+        return
+    }
+    if (!R.doneMs) finish()
+    R.doneMs += ms
+    if (R.doneMs >= 2500) {
+        for (const id of riderIds()) leave(id, true)
+        newRun()
+        sendTrain()
+        M.mode = "ready"
+    }
+}
+
+// ============================================================================
+//  コールバック
+// ============================================================================
+tick = (ms) => {
+    try {
+        const dt = ms > 0 && ms < 1000 ? ms : 50
+        M.ticks++
+        retryTrash(dt)
+        if (M.wantBuild && players().length && chunkReady()) beginBuild()
+        else if (M.mode === "building") stepBuild()
+
+        // !fix の後の送り直し (1 tick に 60 個ずつ)
+        if (M.resend !== null && M.mode !== "building") {
+            for (let n = 0; n < 60 && M.resend < M.parts.length; n++) sendPose(M.parts[M.resend++])
+            if (M.resend >= M.parts.length) M.resend = null
+        }
+
+        if (M.mode === "count") {
+            carryRiders(dt)
+            sendRoll()
+            countDown(dt)
+        } else if (M.mode === "run") {
+            runTick(dt)
+        }
+    } catch (e) {
+        if (!warned.tick) {
+            warned.tick = true
+            try { console.log(TAG + "tick error: " + e) } catch (e2) { /* 何もしない */ }
+        }
+    }
+}
+
+onPlayerAltAction = (playerId, x, y, z, block, targetEId) => {
+    if (targetEId === null || targetEId === undefined) return
+    const part = M.parts.find((p) => p.prompt && p.id === targetEId)
+    if (!part) return
+    // 押しっぱなしで連続して呼ばれるため間引く
+    const now = call("now") || 0
+    const last = lastClick[playerId]
+    lastClick[playerId] = now
+    if (last !== undefined && now - last < 350) return
+    if (part.key === "btnGo") requestGo(playerId)
+    else board(playerId)
+}
+
+onPlayerChat = (playerId, chatMessage) => {
+    const text = String(chatMessage).trim().toLowerCase()
+    if (text === "!ride") board(playerId)
+    else if (text === "!go") requestGo(playerId)
+    else if (text === "!view") nextView(playerId)
+    else if (text === "!exit") leave(playerId, true)
+    else if (text === "!fix") changeRotation(playerId)
+    else if (text === "!roll") changeRoll(playerId)
+    else if (text === "!coaster") {
+        if (M.mode === "run" || M.mode === "count") say(playerId, "人が乗っている間は作り直せません。!exit で降りてから実行してください", "#ffd23c")
+        else requestBuild(playerId)
+    } else return
+    return false                            // コマンドはチャットに流さない
+}
+
+onPlayerJoin = (playerId) => {
+    say(playerId, "ジェットコースター: 列車を右クリック、または !ride で乗車 / !view 視点の切替 / !exit 降りる")
+}
+
+onPlayerLeave = (playerId) => {
+    leave(playerId, false)
+    delete lastClick[playerId]
+}
+
+onClose = () => {
+    M.wantBuild = false
+    destroyAll()
+}
