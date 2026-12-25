@@ -37,6 +37,14 @@ const DEG = Math.PI / 180
 const GATE = { x: -20.05, y: 20.33 }
 const START = -5.97         // 赤い玉の初期位置 (最初の坂の中央から、坂に沿った距離)
 const WHEEL = { x: 9.2, y: 12.8, len: 1.5 }     // 青い玉が落ちてきて回す羽根車
+// 吊り下げチャイム [吊り元 x, 吊り元 y, 長さ, 音の高さ(半音)]。玉が下をくぐると押されて揺れる
+const CHIMES = [[-15, 21.5, 2, 0], [-12.5, 21, 1.75, 4], [-10, 20.5, 1.5, 7]]
+// シーソー橋。軸を少し左へ寄せてあり、玉が乗っていないときは自重で右下がりに戻る
+const BRIDGE = { x: -17.1, y: 15.5, len: 4.6, shift: 0.15, mass: 0.6, from: -4 * DEG, to: 12 * DEG }
+const GATEWHEEL = { x: -12, y: 9.55, len: 1.5 }     // 転がる玉が押して回す回転ゲート
+const TRAMP = { x: -20.4, y: 4.7, len: 2.4, a: -26 * DEG }
+// 羽根つきベルトコンベア (x1,y1)-(x2,y2)。speed は 1 秒に進む距離
+const BELT = { x1: -4.85, y1: 15.8, x2: 8, y2: 16.8, speed: 3, n: 4, h: 0.3 }
 const PANEL = { x: -4.5, z: -13 }
 const DOMINO = { n: 14, x0: -5.4, gap: 0.75, w: 0.15, h: 1.4, mass: 1 }
 const TABLE_Y = 3.5         // ドミノ台の上面
@@ -145,20 +153,14 @@ function add(key, x, y, z, w, h, d, color, opt) {
 }
 
 // 上面の両端 (x1,y1)-(x2,y2) を指定してレールを作る。
-// 地面から見上げても玉が隠れないよう、幅を玉に合わせて細くし、縁は奥側だけに付ける
-function addRail(key, x1, y1, x2, y2) {
+// 地面から見上げても玉が隠れないよう、幅を玉に合わせて細くする
+function addRail(key, x1, y1, x2, y2, color) {
     const a = Math.atan2(y2 - y1, x2 - x1)
-    const len = Math.hypot(x2 - x1, y2 - y1)
-    const mx = (x1 + x2) / 2, my = (y1 + y2) / 2
-    const layer = (k, z, h, d, ly, color) => {
-        const part = add(k, 0, 0, z, len, h, d, color, { glow: 0.45 })
-        placeOn(part, mx, my, a, 0, ly)
-        part.cx = part.x
-        part.cy = part.y
-        return part
-    }
-    layer(key, 0, 0.16, 0.48, -0.08, COL.rail)
-    layer(key + "Back", 0.3, 0.42, 0.12, 0.05, COL.lip)
+    const part = add(key, 0, 0, 0, Math.hypot(x2 - x1, y2 - y1), 0.16, 0.48, color || COL.rail, { glow: 0.45 })
+    placeOn(part, (x1 + x2) / 2, (y1 + y2) / 2, a, 0, -0.08)
+    part.cx = part.x
+    part.cy = part.y
+    return part
 }
 
 function addBall(key, x, y, color) {
@@ -198,13 +200,21 @@ function defineParts() {
 
     // --- 2. ジグザグ坂 (左端と右端の壁で折り返しながら 5 段下る) ---
     add("wallA0", -6.75, 18.3, 0, 0.2, 2.4, 0.6, COL.wall, { glow: 0.45 })
-    addRail("rampB0", -20.1, 14.9, -6.85, 16.3)
+    addRail("rampB0", -14.6, 15.48, -6.85, 16.3)
     add("wallB0", -21.2, 14.4, 0, 0.2, 2.9, 0.6, COL.wall, { glow: 0.45 })
     addRail("rampA", -21.2, 12.9, -7.8, 11.5)
     add("wallA", -6.75, 11.2, 0, 0.2, 2.4, 0.6, COL.wall, { glow: 0.45 })
-    addRail("rampB", -20.1, 7.8, -6.85, 9.2)
-    add("wallB", -21.2, 7.6, 0, 0.2, 2.4, 0.6, COL.wall, { glow: 0.45 })
-    addRail("rampC", -21.1, 6.2, -6.25, 4.35)
+    addRail("rampB", -17.3, 8.1, -6.85, 9.2)
+    addRail("rampC", -18, 5.8, -6.25, 4.35)
+
+    // --- 坂の途中の仕掛け ---
+    CHIMES.forEach((c, i) => add("chime" + i, 0, 0, 0, 0.14, c[2], 0.4, [COL.gold, COL.green, COL.blue][i], { glow: 0.5 }))
+    add("bridge", 0, 0, 0, BRIDGE.len, 0.16, 0.6, COL.gold, { glow: 0.4 })
+    add("bridgePivot", BRIDGE.x, BRIDGE.y - 0.36, 0, 0.4, 0.4, 0.6, COL.frame, { a: Math.PI / 4 })
+    add("turn1", 0, 0, 0, GATEWHEEL.len, 0.14, 0.6, COL.blue, { glow: 0.5 })
+    add("turn2", 0, 0, 0, GATEWHEEL.len, 0.14, 0.58, COL.red, { glow: 0.5 })
+    add("turnHub", GATEWHEEL.x, GATEWHEEL.y, 0.1, 0.3, 0.3, 1, COL.frame)
+    add("trampoline", TRAMP.x, TRAMP.y, 0, TRAMP.len, 0.2, 0.7, COL.green, { glow: 0.7, a: TRAMP.a })
 
     // --- 3. ドミノ ---
     add("table", -1.7, TABLE_Y - 0.1, 0, 12.6, 0.2, 1, COL.rail, { glow: 0.45 })
@@ -235,10 +245,11 @@ function defineParts() {
     add("pan", 0, 0, 0, LIFT.w, 0.16, 0.6, COL.gold, { glow: 0.4 })
     add("panWall", 0, 0, 0, 0.14, 0.8, 0.6, COL.gold, { glow: 0.4 })
 
-    // 青い玉の空中コース: 上の 2 本の長い坂 -> 縦穴を落ちて羽根車を回す -> スイッチのある坂
+    // 青い玉の空中コース: 長い坂 -> 羽根つきベルトで上る -> 縦穴を落ちて羽根車を回す -> スイッチのある坂
     addRail("rampE", -4.2, 17.9, 10.62, 19.35)
-    add("wallE", -5.35, 17.6, 0, 0.2, 2.4, 0.6, COL.wall, { glow: 0.45 })
-    addRail("rampF", -5.25, 16.7, 8, 15.4)
+    add("wallE", -5.35, 17.2, 0, 0.2, 3.2, 0.6, COL.wall, { glow: 0.45 })
+    addRail("belt", BELT.x1, BELT.y1, BELT.x2, BELT.y2, COL.frame)
+    for (let i = 0; i < BELT.n; i++) add("fin" + i, 0, 0, 0, 0.12, BELT.h, 0.56, COL.slowOn, { glow: 0.6 })
     add("chute", 10.35, 13.4, 0, 0.2, 7.2, 0.6, COL.wall, { glow: 0.45 })
     add("wheel1", 0, 0, 0, WHEEL.len, 0.14, 0.6, COL.green, { glow: 0.5 })
     add("wheel2", 0, 0, 0, WHEEL.len, 0.14, 0.58, COL.slowOn, { glow: 0.5 })
@@ -577,7 +588,7 @@ function initSim() {
     S = {
         t: 0, acc: 0, gate: 0, latch: 0,
         bodies: [], hinges: [], pairs: [],
-        landedAt: -1, liftHum: 0, liftDone: false, triggered: false, triggeredAt: 0,
+        landedAt: -1, liftHum: 0, beltHum: 0, liftDone: false, triggered: false, triggeredAt: 0,
         goal: false, goalPress: 0, goalX: P.goalButton.x, flag: FLAG.down, flagW: 0, flagT: 0,
         goalMs: 0, showMs: 0, cues: [],
         log: {},            // 各ギミックが動いた時刻 (装置内の秒)
@@ -610,9 +621,22 @@ function initSim() {
     S.wheel = hingeBody("wheel", WHEEL.x, WHEEL.y, 20 * DEG, [
         [P.wheel1, 0.04, 0, 0], [P.wheel2, 0.04, 0, 0, 90 * DEG],
     ], { drag: 0.6 })
+    S.chimes = CHIMES.map(([x, y, len, note], i) =>
+        hingeBody("chime" + i, x, y, 0, [[P["chime" + i], 0.12, 0, -len / 2]], { drag: 0.5, free: true, note }))
+    S.bridge = hingeBody("bridge", BRIDGE.x, BRIDGE.y, BRIDGE.from,
+        [[P.bridge, BRIDGE.mass, BRIDGE.shift, 0]], { min: BRIDGE.from, max: BRIDGE.to, drag: 0.5 })
+    S.turn = hingeBody("turn", GATEWHEEL.x, GATEWHEEL.y, 45 * DEG, [
+        [P.turn1, 0.04, 0, 0], [P.turn2, 0.04, 0, 0, 90 * DEG],
+    ], { drag: 0.6 })
+    S.fins = []
+    for (let i = 0; i < BELT.n; i++) S.fins.push(newBody("fin" + i, 0, 0, 0, 0, { boxes: [{ part: P["fin" + i], lx: 0, ly: 0 }] }))
+    S.belt = newBody("belt", 0, 0, 0, 0, {
+        vx: BELT.speed * Math.cos(P.belt.a), vy: BELT.speed * Math.sin(P.belt.a),      // ベルト表面の速度
+    })
+    stepBelt()
     S.gold = ballBody("gold", GOLD_X, GOLD_Y, MASS.gold)
-    S.bodies = [S.red, ...S.dom, S.beam, S.blue, S.wheel, S.ham, S.gold]
-    S.hinges = [S.beam, S.wheel, S.ham]
+    S.bodies = [S.red, ...S.chimes, S.bridge, S.turn, ...S.dom, S.beam, S.blue, S.wheel, S.ham, S.gold]
+    S.hinges = [...S.chimes, S.bridge, S.turn, S.beam, S.wheel, S.ham]
     for (const b of [...S.bodies, S.pan]) sync(b)
 
     // --- ぶつかり合う組 (反発係数 e, 摩擦係数 mu) ---
@@ -623,8 +647,12 @@ function initSim() {
     const withBox = (A, ka, B, kb, e, mu) =>
         S.pairs.push({ A, B, box: P[ka], other: P[kb], e, mu, reach: size(P[ka]) + size(P[kb]) })
 
-    withBall(S.red, ground, ["startWall", "rampA0", "wallA0", "rampB0", "wallB0", "rampA", "wallA", "rampB", "wallB", "rampC", "table", "tableStop"], 0.4, 0.5)
+    withBall(S.red, ground, ["startWall", "rampA0", "wallA0", "rampB0", "wallB0", "rampA", "wallA", "rampB", "rampC", "table", "tableStop"], 0.4, 0.5)
     withBall(S.red, ground, ["gate"], 0, 0)
+    withBall(S.red, ground, ["trampoline"], 0.85, 0.5)
+    for (const c of S.chimes) withBall(S.red, c, [c.name], 0.2, 0.1)
+    withBall(S.red, S.bridge, ["bridge"], 0.1, 0.5)
+    withBall(S.red, S.turn, ["turn1", "turn2"], 0.1, 0.1)
     for (let i = 0; i < 4; i++) withBall(S.red, S.dom[i], ["dom" + i], 0.3, 0.3)
     for (let i = 0; i < DOMINO.n; i++) {
         withBox(ground, "table", S.dom[i], "dom" + i, 0, 0.7)
@@ -634,7 +662,9 @@ function initSim() {
     withBox(S.dom[DOMINO.n - 1], "dom" + (DOMINO.n - 1), S.beam, "beamL", 0, 0.15)
     withBall(S.blue, S.beam, ["beam", "cupL", "cupR"], 0, 0.4)
     withBall(S.blue, S.pan, ["pan", "panWall"], 0.2, 0.5)
-    withBall(S.blue, ground, ["rampE", "wallE", "rampF", "chute", "rampD", "bumper"], 0.25, 0.5)
+    withBall(S.blue, ground, ["rampE", "wallE", "chute", "rampD", "bumper"], 0.25, 0.5)
+    withBall(S.blue, S.belt, ["belt"], 0.1, 0.5)
+    for (const f of S.fins) withBall(S.blue, f, [f.name], 0, 0.1)
     withBall(S.blue, S.wheel, ["wheel1", "wheel2"], 0.2, 0.3)
     withBall(S.gold, S.ham, ["hammerHead"], 0.4, 0.2)
     const stairs = []
@@ -656,6 +686,15 @@ function onWake(b) {
     } else if (b === S.beam) {
         mark("seesaw")
         sound("wood3", 1, 0.7, b.x, b.y)
+    } else if (b.note !== undefined) {
+        mark(b.name)
+        sound("harp_pling", 1, Math.pow(2, b.note / 12), b.x, b.y)
+    } else if (b === S.bridge) {
+        mark("bridge")
+        sound("rpgCreak1", 0.9, 0.9, b.x, b.y)
+    } else if (b === S.turn) {
+        mark("turn")
+        sound("rpgMetalLatch", 0.8, 1.3, b.x, b.y)
     } else if (b === S.wheel) {
         mark("wheel")
         sound("rpgCreak1", 0.9, 1.5, b.x, b.y)
@@ -718,20 +757,56 @@ function stepLift() {
     sync(pan)
 }
 
+// 羽根つきベルト。羽根はモーターで一定の速さでベルトを 1 周し、玉は羽根に押されて坂を上る
+function stepBelt() {
+    const { a, w: len } = M.P.belt
+    const off = 0.08 + BELT.h / 2, arc = Math.PI * off, loop = 2 * (len + arc)
+    S.fins.forEach((f, i) => {
+        const s = S.t * BELT.speed + i * loop / BELT.n
+        const laps = Math.floor(s / loop)
+        let d = s - laps * loop, x, turn
+        if (d < len) { x = d - len / 2; turn = 0 }                                      // 上側を右へ
+        else if ((d -= len) < arc) { x = len / 2; turn = d / off }                      // 右端で折り返す
+        else if ((d -= arc) < len) { x = len / 2 - d; turn = Math.PI }                  // 下側を左へ戻る
+        else { x = -len / 2; turn = Math.PI + (d - len) / off }
+        const ox = f.x, oy = f.y, oa = f.a
+        placeOn(f, M.P.belt.x, M.P.belt.y, a, x + off * Math.sin(turn), off * Math.cos(turn))
+        f.a = a - turn - laps * 2 * Math.PI
+        if (S.t > 0) {
+            f.vx = (f.x - ox) / STEP
+            f.vy = (f.y - oy) / STEP
+            f.w = (f.a - oa) / STEP
+        }
+        sync(f)
+    })
+}
+
 function stepWorld() {
     const P = M.P, red = S.red, blue = S.blue, gold = S.gold
     S.t += STEP
     S.gate = Math.min(1, S.gate + STEP / 0.35)
     stepLift()
+    stepBelt()
     stepBodies()
 
     // 赤い玉
-    ballSound(red, "wood2")
-    for (const k of ["wallA0", "wallB0", "wallA", "wallB"]) if (red.hitPart === P[k]) mark(k)
+    if (ballSound(red, red.hitPart === P.trampoline ? null : "wood2") && red.hitPart === P.trampoline) {
+        mark("trampoline")
+        sound("bow", 1, 0.6, red.x, red.y)
+        sound("harp_pling", 1, 0.75, red.x, red.y)
+    }
+    for (const k of ["wallA0", "wallB0", "wallA"]) if (red.hitPart === P[k]) mark(k)
 
     // 青い玉
     ballSound(blue, "step_stone1")
     if (blue.hitPart === P.wallE) mark("wallE")
+    if (blue.hitPart === P.belt) {
+        mark("belt")
+        if (S.t - S.beltHum > 0.3) {
+            S.beltHum = S.t
+            sound("reel", 0.4, 1, blue.x, blue.y)
+        }
+    }
     if (S.log.launch === undefined && blue.awake && !blue.touching) {
         mark("launch")
         sound("bow", 0.9, 0.8, blue.x, blue.y)
