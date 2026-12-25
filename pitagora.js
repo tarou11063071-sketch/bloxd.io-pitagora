@@ -12,11 +12,11 @@
 // ============================================================================
 
 const CFG = {
-    origin: [0, 10, 0],     // 装置の基準点 (床の高さ・左右中央)。ここだけ変えれば全体が移動する
+    origin: [0, 10, 0],     // 装置の基準点 (床の高さ)。装置は x -22 から +13、y 0 から 22 の範囲に建つ。ここだけ変えれば全体が移動する
     autoBuild: true,        // ワールド開始時に自動で装置を生成する
     autoResetMs: 5000,      // ゴールから自動リセットまでの時間
     slowRate: 0.5,          // スローモーションの倍率
-    timeoutSec: 60,         // 万一連鎖が止まったときに自動リセットする時間 (装置内時間)
+    timeoutSec: 120,        // 万一連鎖が止まったときに自動リセットする時間 (装置内時間)
     backdrop: true,         // 動きを見やすくする濃色の背景板
     hideDist: 160,          // この距離まで表示する
     soundDist: 70,          // 効果音が届く距離
@@ -24,7 +24,7 @@ const CFG = {
 
     // 表示の補正。見た目が下の説明と違うときだけ変更する
     boxPivot: 0,            // 0 = Box の中心が座標 / 0.5 = Box の底面が座標
-    rotSign: 1,             // 坂の傾きが玉の動きと逆に見えるときは -1
+    rotSign: -1,            // Bloxd の z 軸の回転は数学の向きと逆なので -1 (ゲーム画面で確認済み)
 }
 
 // ---------------------------------------------------------------- 物理定数
@@ -34,11 +34,15 @@ const R = 0.28              // 玉の半径
 const DEG = Math.PI / 180
 
 // ---------------------------------------------------------------- 配置の定数
-const DOMINO = { n: 12, x0: -3.9, gap: 0.75, w: 0.15, h: 1.4, mass: 1 }
+const GATE = { x: -20.05, y: 20.33 }
+const START = -5.97         // 赤い玉の初期位置 (最初の坂の中央から、坂に沿った距離)
+const WHEEL = { x: 9.2, y: 12.8, len: 1.5 }     // 青い玉が落ちてきて回す羽根車
+const PANEL = { x: -4.5, z: -13 }
+const DOMINO = { n: 14, x0: -5.4, gap: 0.75, w: 0.15, h: 1.4, mass: 1 }
 const TABLE_Y = 3.5         // ドミノ台の上面
 // への字のシーソー。角度は右腕の向きで、左腕はそこから bend だけ起きている (ドミノにほぼ真上から叩かれる角度)
 const SEESAW = { x: 6.5, y: 3.65, thick: 0.16, left: 1.15, right: 2.5, seat: 2.2, bend: 20 * DEG, from: -36 * DEG, to: -20 * DEG }
-const LIFT = { x: 11.6, low: 3.6, high: 10.2, w: 1.7, rest: -4 * DEG, tilt: 14 * DEG, sec: 3 }
+const LIFT = { x: 11.6, low: 3.6, high: 19.6, w: 1.7, rest: -4 * DEG, tilt: 14 * DEG, sec: 5 }
 const HAMMER = { x: 3.4, y: 14.2, len: 3.9, headW: 1.1, headH: 0.5, hold: 68 * DEG }
 const GOLD_X = HAMMER.x - HAMMER.headW / 2 - R - 0.02
 const GOLD_Y = HAMMER.y - HAMMER.len
@@ -179,30 +183,34 @@ function defineParts() {
     const P = M.P
 
     // --- 操作パネル (装置の正面) ---
-    add("panel", 0, 0.45, -7, 6.2, 0.9, 1.1, COL.dark)
-    add("btnStart", -2, 1.15, -7, 1.5, 0.5, 0.8, COL.green, { glow: 0.5, name: "[START]", prompt: "START" })
-    add("btnReset", 0, 1.15, -7, 1.5, 0.5, 0.8, COL.stop, { glow: 0.5, name: "[RESET]", prompt: "RESET" })
-    add("btnSlow", 2, 1.15, -7, 1.5, 0.5, 0.8, M.slow ? COL.slowOn : COL.slowOff,
+    add("panel", PANEL.x, 0.45, PANEL.z, 6.2, 0.9, 1.1, COL.dark)
+    add("btnStart", PANEL.x - 2, 1.15, PANEL.z, 1.5, 0.5, 0.8, COL.green, { glow: 0.5, name: "[START]", prompt: "START" })
+    add("btnReset", PANEL.x, 1.15, PANEL.z, 1.5, 0.5, 0.8, COL.stop, { glow: 0.5, name: "[RESET]", prompt: "RESET" })
+    add("btnSlow", PANEL.x + 2, 1.15, PANEL.z, 1.5, 0.5, 0.8, M.slow ? COL.slowOn : COL.slowOff,
         { glow: 0.5, name: slowLabel(), prompt: "SLOW MO" })
 
-    if (CFG.backdrop) add("backdrop", -0.75, 7.75, 1.05, 28.5, 15.5, 0.3, COL.dark, { glow: 0.35 })
+    if (CFG.backdrop) add("backdrop", -4.55, 11.2, 1.05, 35.7, 22.4, 0.3, COL.dark, { glow: 0.35 })
 
     // --- 1. 発射台 ---
-    addRail("rampA", -14.2, 12.9, -7.8, 11.5)
-    add("startWall", -14.2, 13.25, 0, 0.2, 1.1, 0.6, COL.wall, { glow: 0.45 })
-    add("gate", -13.05, 13.1, 0, 0.12, 0.8, 0.5, COL.gate, { glow: 0.5 })
+    addRail("rampA0", -21.2, 20, -7.8, 18.6)
+    add("startWall", -21.2, 20.35, 0, 0.2, 1.1, 0.6, COL.wall, { glow: 0.45 })
+    add("gate", GATE.x, GATE.y, 0, 0.12, 0.8, 0.5, COL.gate, { glow: 0.5 })
 
-    // --- 2. ジグザグ坂 ---
+    // --- 2. ジグザグ坂 (左端と右端の壁で折り返しながら 5 段下る) ---
+    add("wallA0", -6.75, 18.3, 0, 0.2, 2.4, 0.6, COL.wall, { glow: 0.45 })
+    addRail("rampB0", -20.1, 14.9, -6.85, 16.3)
+    add("wallB0", -21.2, 14.4, 0, 0.2, 2.9, 0.6, COL.wall, { glow: 0.45 })
+    addRail("rampA", -21.2, 12.9, -7.8, 11.5)
     add("wallA", -6.75, 11.2, 0, 0.2, 2.4, 0.6, COL.wall, { glow: 0.45 })
-    addRail("rampB", -13.1, 7.8, -6.85, 9.2)
-    add("wallB", -14.2, 7.6, 0, 0.2, 2.4, 0.6, COL.wall, { glow: 0.45 })
-    addRail("rampC", -14.1, 6.2, -4.75, 4.35)
+    addRail("rampB", -20.1, 7.8, -6.85, 9.2)
+    add("wallB", -21.2, 7.6, 0, 0.2, 2.4, 0.6, COL.wall, { glow: 0.45 })
+    addRail("rampC", -21.1, 6.2, -6.25, 4.35)
 
     // --- 3. ドミノ ---
-    add("table", -0.95, TABLE_Y - 0.1, 0, 11.1, 0.2, 1, COL.rail, { glow: 0.45 })
-    add("tableStop", -6.4, TABLE_Y + 0.25, 0, 0.2, 0.5, 0.6, COL.wall, { glow: 0.45 })
+    add("table", -1.7, TABLE_Y - 0.1, 0, 12.6, 0.2, 1, COL.rail, { glow: 0.45 })
+    add("tableStop", -7.9, TABLE_Y + 0.25, 0, 0.2, 0.5, 0.6, COL.wall, { glow: 0.45 })
     add("toe", DOMINO.x0 + (DOMINO.n - 1) * DOMINO.gap + DOMINO.w / 2 + 0.04, TABLE_Y + 0.025, 0, 0.06, 0.05, 0.9, COL.frame)   // 最後のドミノの足止め
-    add("tableLeg1", -4.8, 1.65, 0, 0.35, 3.3, 0.8, COL.frame)
+    add("tableLeg1", -6.3, 1.65, 0, 0.35, 3.3, 0.8, COL.frame)
     add("tableLeg2", 3.2, 1.65, 0, 0.35, 3.3, 0.8, COL.frame)
     for (let i = 0; i < DOMINO.n; i++) {
         add("dom" + i, DOMINO.x0 + i * DOMINO.gap, TABLE_Y + DOMINO.h / 2, 0,
@@ -220,15 +228,24 @@ function defineParts() {
 
     // --- 5. エレベーター ---
     const midY = (LIFT.low + LIFT.high) / 2
-    add("liftPost1", LIFT.x - 0.6, midY, 0.7, 0.18, 9.6, 0.18, COL.frame)
-    add("liftPost2", LIFT.x + 0.6, midY, 0.7, 0.18, 9.6, 0.18, COL.frame)
-    add("liftTop", LIFT.x, midY + 4.9, 0.55, 1.8, 0.25, 0.6, COL.frame)
+    add("liftPost1", LIFT.x - 0.6, midY, 0.7, 0.18, 19, 0.18, COL.frame)
+    add("liftPost2", LIFT.x + 0.6, midY, 0.7, 0.18, 19, 0.18, COL.frame)
+    add("liftTop", LIFT.x, midY + 9.6, 0.55, 1.8, 0.25, 0.6, COL.frame)
     add("liftBase", LIFT.x, 1.3, 0, 1.9, 2.6, 1.1, COL.frame)
     add("pan", 0, 0, 0, LIFT.w, 0.16, 0.6, COL.gold, { glow: 0.4 })
     add("panWall", 0, 0, 0, 0.14, 0.8, 0.6, COL.gold, { glow: 0.4 })
-    addRail("rampD", 7.45, 9.5, 10.62, 9.95)
-    add("bumper", 7.35, 9.85, 0, 0.2, 0.9, 0.6, COL.wall, { glow: 0.45 })
-    add("trigger", 8.2, 9.63, 0, 0.6, 0.1, 0.5, COL.stop, { glow: 0.7, a: Math.atan2(0.45, 3.17) })
+
+    // 青い玉の空中コース: 上の 2 本の長い坂 -> 縦穴を落ちて羽根車を回す -> スイッチのある坂
+    addRail("rampE", -4.2, 17.9, 10.62, 19.35)
+    add("wallE", -5.35, 17.6, 0, 0.2, 2.4, 0.6, COL.wall, { glow: 0.45 })
+    addRail("rampF", -5.25, 16.7, 8, 15.4)
+    add("chute", 10.35, 13.4, 0, 0.2, 7.2, 0.6, COL.wall, { glow: 0.45 })
+    add("wheel1", 0, 0, 0, WHEEL.len, 0.14, 0.6, COL.green, { glow: 0.5 })
+    add("wheel2", 0, 0, 0, WHEEL.len, 0.14, 0.58, COL.slowOn, { glow: 0.5 })
+    add("wheelHub", WHEEL.x, WHEEL.y, 0.1, 0.3, 0.3, 1, COL.frame)
+    addRail("rampD", 7.45, 9.5, 10.25, 9.9)
+    add("bumper", 7.35, 10.2, 0, 0.2, 1.6, 0.6, COL.wall, { glow: 0.45 })
+    add("trigger", 8.2, 9.63, 0, 0.6, 0.1, 0.5, COL.stop, { glow: 0.7, a: Math.atan2(0.4, 2.8) })
 
     // --- 6. 振り子ハンマー ---
     add("hammerBeam", HAMMER.x, HAMMER.y + 0.3, 0.45, 2.6, 0.25, 0.9, COL.frame)
@@ -257,7 +274,7 @@ function defineParts() {
     add("flag2", 0, 0, 0.62, 0.85, 0.95, 0.07, COL.gold, { glow: 0.7 })
 
     // --- 玉 ---
-    const start = restOn(P.rampA, -2.38)
+    const start = restOn(P.rampA0, START)
     addBall("red", start.x, start.y, COL.red)
     addBall("blue", 0, 0, COL.blue)
     addBall("gold", GOLD_X, GOLD_Y, COL.gold)
@@ -288,7 +305,7 @@ function setBall(key, b) {
 
 function poseMoving() {
     const P = M.P
-    P.gate.y = 13.1 + 0.95 * ease(S.gate)
+    P.gate.y = GATE.y + 0.95 * ease(S.gate)
     P.trigger.y = 9.63 - (S.triggered ? 0.07 : 0)
     placeOn(P.latch, HAMMER.x, HAMMER.y, HAMMER.hold, 0.62 * ease(S.latch) - 0.1, -HAMMER.len - HAMMER.headH / 2 - 0.1)
     P.goalButton.x = S.goalX - 0.12 * ease(S.goalPress)
@@ -339,7 +356,7 @@ function hingeBody(name, x, y, angle, pieces, opt) {
         ty += m * ly
         boxes.push({ part, lx, ly, la: la || 0 })
     }
-    const b = newBody(name, x, y, mass, inertia, { hinge: true, a: angle, tx, ty, boxes })
+    const b = newBody(name, x, y, mass, inertia, { hinge: true, drag: 0.15, a: angle, tx, ty, boxes })
     b.im = 0
     return Object.assign(b, opt)
 }
@@ -495,7 +512,7 @@ function stepBodies() {
         if (b.hinge) {
             // 軸まわりの重力トルクと、軸受けのわずかな摩擦
             b.w -= G * (b.tx * Math.cos(b.a) - b.ty * Math.sin(b.a)) * b.ii * STEP
-            b.w *= 1 - 0.15 * STEP
+            b.w *= 1 - b.drag * STEP
         } else {
             b.vy -= G * STEP
         }
@@ -556,7 +573,7 @@ function stepBodies() {
 // ============================================================================
 function initSim() {
     const P = M.P, ss = SEESAW
-    const start = restOn(P.rampA, -2.38)
+    const start = restOn(P.rampA0, START)
     S = {
         t: 0, acc: 0, gate: 0, latch: 0,
         bodies: [], hinges: [], pairs: [],
@@ -590,9 +607,12 @@ function initSim() {
     S.ham = hingeBody("hammer", HAMMER.x, HAMMER.y, HAMMER.hold, [
         [P.hammerArm, MASS.arm, 0, -HAMMER.len / 2], [P.hammerHead, MASS.head, 0, -HAMMER.len],
     ], { free: true })
+    S.wheel = hingeBody("wheel", WHEEL.x, WHEEL.y, 20 * DEG, [
+        [P.wheel1, 0.04, 0, 0], [P.wheel2, 0.04, 0, 0, 90 * DEG],
+    ], { drag: 0.6 })
     S.gold = ballBody("gold", GOLD_X, GOLD_Y, MASS.gold)
-    S.bodies = [S.red, ...S.dom, S.beam, S.blue, S.ham, S.gold]
-    S.hinges = [S.beam, S.ham]
+    S.bodies = [S.red, ...S.dom, S.beam, S.blue, S.wheel, S.ham, S.gold]
+    S.hinges = [S.beam, S.wheel, S.ham]
     for (const b of [...S.bodies, S.pan]) sync(b)
 
     // --- ぶつかり合う組 (反発係数 e, 摩擦係数 mu) ---
@@ -603,7 +623,7 @@ function initSim() {
     const withBox = (A, ka, B, kb, e, mu) =>
         S.pairs.push({ A, B, box: P[ka], other: P[kb], e, mu, reach: size(P[ka]) + size(P[kb]) })
 
-    withBall(S.red, ground, ["startWall", "rampA", "wallA", "rampB", "wallB", "rampC", "table", "tableStop"], 0.4, 0.5)
+    withBall(S.red, ground, ["startWall", "rampA0", "wallA0", "rampB0", "wallB0", "rampA", "wallA", "rampB", "wallB", "rampC", "table", "tableStop"], 0.4, 0.5)
     withBall(S.red, ground, ["gate"], 0, 0)
     for (let i = 0; i < 4; i++) withBall(S.red, S.dom[i], ["dom" + i], 0.3, 0.3)
     for (let i = 0; i < DOMINO.n; i++) {
@@ -614,7 +634,8 @@ function initSim() {
     withBox(S.dom[DOMINO.n - 1], "dom" + (DOMINO.n - 1), S.beam, "beamL", 0, 0.15)
     withBall(S.blue, S.beam, ["beam", "cupL", "cupR"], 0, 0.4)
     withBall(S.blue, S.pan, ["pan", "panWall"], 0.2, 0.5)
-    withBall(S.blue, ground, ["rampD", "bumper"], 0.25, 0.5)
+    withBall(S.blue, ground, ["rampE", "wallE", "rampF", "chute", "rampD", "bumper"], 0.25, 0.5)
+    withBall(S.blue, S.wheel, ["wheel1", "wheel2"], 0.2, 0.3)
     withBall(S.gold, S.ham, ["hammerHead"], 0.4, 0.2)
     const stairs = []
     for (let i = 0; i < STAIR.n; i++) stairs.push("step" + i)
@@ -635,6 +656,10 @@ function onWake(b) {
     } else if (b === S.beam) {
         mark("seesaw")
         sound("wood3", 1, 0.7, b.x, b.y)
+    } else if (b === S.wheel) {
+        mark("wheel")
+        sound("rpgCreak1", 0.9, 1.5, b.x, b.y)
+        sound("wood3", 0.9, 1.3, b.x, b.y)
     } else if (b === S.gold && S.log.strike === undefined) {
         mark("strike")
         sound("successfulBowHit", 1, 0.8, b.x, b.y)
@@ -702,11 +727,11 @@ function stepWorld() {
 
     // 赤い玉
     ballSound(red, "wood2")
-    if (red.hitPart === P.wallA) mark("wallA")
-    if (red.hitPart === P.wallB) mark("wallB")
+    for (const k of ["wallA0", "wallB0", "wallA", "wallB"]) if (red.hitPart === P[k]) mark(k)
 
     // 青い玉
     ballSound(blue, "step_stone1")
+    if (blue.hitPart === P.wallE) mark("wallE")
     if (S.log.launch === undefined && blue.awake && !blue.touching) {
         mark("launch")
         sound("bow", 0.9, 0.8, blue.x, blue.y)
@@ -803,7 +828,7 @@ function celebrate(ms) {
     S.showMs -= ms
     if (S.showMs <= 0 && S.goalMs < CFG.autoResetMs - 700) {
         S.showMs = 380
-        const x = -9 + Math.random() * 18, y = 9 + Math.random() * 6
+        const x = -17 + Math.random() * 25, y = 11 + Math.random() * 9
         const p = world(x, y, -1.5)
         call("playParticleEffect", {
             presetId: FIREWORKS[Math.floor(Math.random() * FIREWORKS.length)] + "FirecrackerLarge",
@@ -886,7 +911,7 @@ function cleanLeftovers() {
         for (const id of old.ids) {
             // ID が別の物に使い回されていないよう、装置の範囲内にある物だけ消す
             const p = call("getPosition", id)
-            if (p && Math.abs(p[0] - old.o[0]) < 17 && Math.abs(p[1] - old.o[1] - 8) < 11 && Math.abs(p[2] - old.o[2]) < 9) {
+            if (p && Math.abs(p[0] - old.o[0] + 4.5) < 20 && Math.abs(p[1] - old.o[1] - 11) < 14 && Math.abs(p[2] - old.o[2]) < 16) {
                 call("deleteMeshEntity", id)
             }
         }
@@ -958,8 +983,8 @@ function startRun() {
     M.mode = "running"
     mark("start")
     sound("uiClick", 1, 1, M.P.btnStart.x, 1)
-    sound("game_start_countdown_final", 0.7, 1, -13, 13)
-    sound("trapdoorOpen", 1, 1.1, -13, 13)                       // ゲートが開く
+    sound("game_start_countdown_final", 0.7, 1, GATE.x, GATE.y)
+    sound("trapdoorOpen", 1, 1.1, GATE.x, GATE.y)                       // ゲートが開く
     say(null, "スタート！", "#7dff9a")
 }
 
@@ -983,7 +1008,7 @@ function toggleSlow() {
             call("setTargetedPlayerSettingForEveryone", part.id, "nameTagInfo", { content: [slowLabel()] }, true)
         }
     }
-    sound("uiClick", 1, M.slow ? 0.7 : 1.3, 2, 1)
+    sound("uiClick", 1, M.slow ? 0.7 : 1.3, PANEL.x + 2, 1)
     say(null, "スローモーション " + (M.slow ? "ON (" + CFG.slowRate + " 倍速)" : "OFF"), "#ffd23c")
 }
 
