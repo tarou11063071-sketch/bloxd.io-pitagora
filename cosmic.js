@@ -21,15 +21,15 @@ const CFG = {
     clearRadius: 80,        // 消去する範囲
     autoResetMs: 5000,      // ゴールから自動リセットまで
     slowRate: 0.5,
-    volume: 1,              // 全体の音量 (0〜1)
+    volume: 0.7,            // 全体の音量 (0〜1)。0.7 より上げると、音が重なる場面で割れやすい
     soundDist: 90,          // 音が聞こえる距離
     hideDist: 160,
     hideY: -8,              // 出番のないパーツをしまう高さ (地面の下)
 }
 
-// ドレミファソラシ ド レミファソラシ ド (1 = ド)。harp_pling の再生速度に使う
+// ドレミファソラシ ド レミファソラシ ド (1 = ド)。harp_pling は元の高さがちょうどド (C4) なので、この速さで音階になる
 const SCALE_RATES = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23, 24].map((n) => Math.pow(2, n / 12))
-// 低音 (bass) の根音
+// 和音の根音 (1 = ド)
 const ROOT = { C: 1, D: 1.122, E: 0.63, F: 0.667, G: 0.749, A: 0.841 }
 
 const BEAT = 0.4            // 150 BPM。1 拍 = 8 tick, 16 分音符 = 2 tick なので、音が tick にぴったり合う
@@ -143,14 +143,30 @@ function hue(h) {
 }
 
 // ============================================================================
-//  音 (harp_pling = 主旋律, bass = 低音, trumpetNote1 = ファンファーレ)
+//  音。どの音源も元の高さと鳴り始めの遅れが違うので、合わせてから鳴らす
 // ============================================================================
 function sound(name, volume, rate, at) {
     call("broadcastSound", name, clamp(volume * CFG.volume, 0, 1), clamp(rate, 0.5, 4),
-        { playerIdOrPos: world(at || CENTER), maxHearDist: CFG.soundDist, refDistance: 25 })
+        { playerIdOrPos: world(at || CENTER), maxHearDist: CFG.soundDist, refDistance: 40 })
 }
 const note = (n, volume, at) => sound("harp_pling", volume, SCALE_RATES[n], at)
 const chord = (list, volume, at) => list.forEach((n) => note(n, volume, at))
+// 低音: 短い打音 (bass) に、1〜2 オクターブ低いハープの響きを重ねる
+function low(root, volume, at) {
+    const rate = ROOT[root]
+    sound("bass", volume, rate, at)
+    sound("harp_pling", volume * 0.75, rate > 0.9 ? rate / 2 : rate, at)
+}
+// クリスタル: exp_collect は「ド + ソ」の高い 2 音でできている (1 = 高いド)
+const crystal = (rate, volume, at) => sound("exp_collect", volume, rate, at)
+// トランペット: 元の高さは、ドから数えて 7.33 / 11.25 / 14.31 半音。いちばん近い音源を選んで正しい高さへ直す
+const HORNS = [["trumpetNote1", 7.33], ["trumpetNote2", 11.25], ["trumpetNote3", 14.31]]
+function horns(semitones, volume) {
+    for (const n of semitones) {
+        const h = HORNS.reduce((a, b) => Math.abs(b[1] - n) < Math.abs(a[1] - n) ? b : a)
+        sound(h[0], volume, Math.pow(2, (n - h[1]) / 12))
+    }
+}
 
 // ============================================================================
 //  光の粒
@@ -518,8 +534,8 @@ function buildScript() {
     }
 
     // --- 充填 ---
-    for (let i = 0; i < 5; i++) at(i * 0.2, () => { sound("sonarBeep", 0.35, 1 + i * 0.25, LASER[0]); flash("muzzle", COL.white, 0.1) })
-    at(0, () => sound("bass", 0.8, ROOT.C, LASER[0]))
+    ;[0, 2, 4, 7, 9].forEach((n, i) => at(i * 0.2, () => { note(n, 0.45 + 0.08 * i, LASER[0]); flash("muzzle", COL.white, 0.1) }))
+    at(0, () => { low("C", 0.8, LASER[0]); sound("sonarBeep", 0.2, 1, LASER[0]) })
 
     // --- 1. 発射と 6 連続反射 (ソラシドレミ と上がり、コアで高いソ) ---
     at(AT.fire, () => {
@@ -530,14 +546,16 @@ function buildScript() {
     for (let k = 1; k <= 6; k++) {
         at(AT.fire + k * 0.2, () => {
             note(3 + k, 0.9, LASER[k])
-            sound("glass" + (1 + k % 3), 0.16, 1.5 + k * 0.25, LASER[k])
+            crystal(SCALE_RATES[3 + k], 0.4, LASER[k])
+            sound("glass" + (1 + k % 3), 0.12, 1.5, LASER[k])
             flash("mirror" + k, COL.white, 0.25)
             burst(LASER[k], hue(k * 48), 16, 7, 0.4, 0.5)
         })
     }
     at(AT.core, () => {
         chord([4, 7, 9, 11], 0.7, CORE)
-        sound("bass", 0.9, ROOT.C, CORE)
+        crystal(2, 0.5, CORE)
+        low("C", 0.9, CORE)
         look("core", COL.white, 1)
         burst(CORE, COL.cyan, 40, 8, 0.5, 0.8)
     })
@@ -551,11 +569,11 @@ function buildScript() {
     // --- 2. 反重力の浮上 (ラドミラ → ファラドファ と昇る) ---
     at(AT.rise, () => {
         sound("cryptWhoosh", 0.5, 0.7, CORE)
-        sound("bass", 0.9, ROOT.A, CORE)
+        low("A", 0.9, CORE)
         look("core", COL.blue, 0.8)
         burst(CORE, COL.blue, 30, 6, 0.5, 0.9)
     })
-    at(AT.rise + 4 * BEAT, () => sound("bass", 0.9, ROOT.F, CORE))
+    at(AT.rise + 4 * BEAT, () => low("F", 0.9, CORE))
     const climb = [5, 7, 9, 12, 5, 7, 10, 12]
     climb.forEach((n, i) => {
         at(AT.rise + i * BEAT, () => note(n, 0.7, ballAt(S.t)))
@@ -566,14 +584,14 @@ function buildScript() {
     // --- 3. 4 連続ワープ (低い吸い込み → 高い飛び出し) ---
     AT.warp.forEach((w, i) => {
         const root = ["C", "G", "A", "F"][i], run = [[7, 9, 11], [8, 11, 13], [9, 12, 14], [10, 12, 14]][i]
+        at(w - 0.8, () => sound("cryptWhoosh", 0.7, 1.5, BLUE_AT[i]))        // 0.8 秒後にいちばん大きくなる
         at(w, () => {
-            sound("warperPhase1", 0.7, 0.6 + i * 0.05, BLUE_AT[i])
-            sound("bass", 1, ROOT[root], BLUE_AT[i])
+            low(root, 1, BLUE_AT[i])
             flash("blue" + (i % 2) + "a", COL.white, 0.25)
             burst(BLUE_AT[i], COL.blue, 20, 5, 0.45, 0.4)
         })
         at(w + AT.dwell, () => {
-            sound("magicAccent" + (1 + i), 0.55, 1.5 + i * 0.2, ORANGE_AT[i])
+            crystal([1, 1.4983, 1.6818, 1.3348][i], 0.6, ORANGE_AT[i])
             sound("snare", 0.45, 1, ORANGE_AT[i])
             flash("orange" + (i % 2) + "a", COL.white, 0.25)
             burst(ORANGE_AT[i], COL.orange, 36, 10, 0.5, 0.6)
@@ -590,20 +608,21 @@ function buildScript() {
     drums(AT.warp[0] + 0.2, AT.orbit, 0.4, "hat", 0.3, 1.1)
 
     // --- 4. ブラックホール (1/4 周ごとに拍を打つので、公転とともに速くなる) ---
-    at(AT.orbit, () => { sound("pulseFromTheDark", 0.7, 0.8, HOLE); burst(HOLE, COL.gold, 24, 6, 0.5, 0.6) })
+    at(AT.orbit, () => { sound("suspenseRiser", 0.4, 1.122, HOLE); burst(HOLE, COL.gold, 24, 6, 0.5, 0.6) })
     for (let k = 0; k < 12; k++) {
         at(orbitBeat(k), () => {
             sound("bd", 0.7 + 0.025 * k, 1, HOLE)
-            sound("bass", 0.7, k < 6 ? ROOT.A : ROOT.G * (k < 10 ? 1 : 1.335), HOLE)
+            low(k < 8 ? "A" : "G", 0.7 + 0.02 * k, HOLE)
             note([5, 7, 9, 12, 5, 7, 9, 12, 6, 8, 11, 13][k], 0.45 + 0.03 * k, orbitAt(S.t))
             if (k % 2) sound("hat", 0.35, 1.2, HOLE)
             burst(orbitAt(S.t), COL.cyan, 8, 4, 0.35, 0.4)
         })
     }
+    at(AT.fling - 0.4, () => sound("bigDrumSwish1", 0.8, 1, HOLE))           // 0.4 秒後に打音が来る
     at(AT.fling, () => {
-        sound("bigDrumSwish1", 0.9, 1.1, HOLE)
-        sound("cryptWhoosh", 0.7, 1.4, HOLE)
-        note(14, 0.7, HOLE)
+        sound("cryptWhoosh", 0.7, 1.5, HOLE)                                // プリズムに当たる瞬間に最大になる
+        low("G", 1, HOLE)
+        chord([11, 13], 0.7, HOLE)
         burst(orbitAt(AT.fling), COL.white, 40, 12, 0.5, 0.6)
     })
     for (let i = 0; i < 4; i++) at(AT.fling + 0.2 * i, () => sound("snare", 0.3 + 0.12 * i, 1 + 0.08 * i, PRISM))
@@ -611,22 +630,25 @@ function buildScript() {
     // --- 5. 4 色に分裂して二重リングを駆け抜ける ---
     at(AT.split, () => {
         chord([4, 7, 9, 11], 0.8, PRISM)
-        sound("glass1", 0.6, 1.3, PRISM)
-        sound("bass", 1, ROOT.C, PRISM)
+        crystal(1, 0.7, PRISM)
+        sound("glass1", 0.3, 1.3, PRISM)
+        low("C", 1, PRISM)
         sound("bd", 0.9, 1, PRISM)
         look("prism", COL.white, 1)
         ORB_COL.forEach((c) => burst(PRISM, c, 16, 11, 0.5, 0.7))
     })
     at(AT.split + 0.05, () => ORB_COL.forEach((c, j) => cube("beam" + j, 0.45, c)))
     at(AT.split + 0.3, () => look("prism", COL.ice, 0.55))
-    const rush = [4, 7, 9, 11, 9, 7, 5, 9, 11, 12, 11, 9, 8, 11, 13, 14]
+    const rush = [4, 7, 9, 11, 9, 7, 5, 7, 10, 12, 10, 7, 10, 12, 11, 13]
     rush.forEach((n, i) => at(AT.split + 0.2 + i * 0.1, () => {
         note(n, 0.55, orbAt(i % 4, S.t))
         if (i % 2 === 0) flash("gyro" + (i / 2), COL.white, 0.2)
         else flash("gyro" + (8 + (i - 1) / 2), COL.white, 0.2)
     }))
-    at(16.0, () => { sound("bass", 0.9, ROOT.F); sound("drumSwish1", 0.6, 1.2) })
-    at(AT.dive, () => { sound("bass", 0.9, ROOT.G); sound("bigDrumSwish2", 0.6, 1.2) })
+    at(16.0, () => low("F", 0.9))
+    at(AT.dive - 0.4, () => sound("bigDrumSwish2", 0.6, 1))
+    at(AT.dive, () => low("G", 0.9))
+    ;[4, 6, 8, 11, 13, 11].forEach((n, i) => at(AT.keys - 0.6 + i * 0.1, () => note(n, 0.45 + 0.05 * i, orbAt(i % 4, S.t))))
     for (let i = 0; i < 6; i++) at(AT.keys - 0.6 + i * 0.1, () => sound("snare", 0.2 + 0.08 * i, 1))
     drums(AT.split + 0.4, AT.dive, 0.4, "bd", 0.6, 1)
 
@@ -637,9 +659,10 @@ function buildScript() {
     }))
     BASS_LINE.forEach((root, i) => {
         const t = AT.keys + i * 2 * BEAT
-        at(t, () => { sound("bass", 1, ROOT[root]); sound("bd", 0.75, 1) })
+        // 和音が変わるたびに、上でミ・レ・ド・ソ・ラ・ソ・ラ・レ とクリスタルの旋律が鳴る
+        at(t, () => { low(root, 0.95); sound("bd", 0.75, 1); crystal([1.26, 1.122, 1, 0.749, 0.841, 0.749, 0.841, 1.122][i], 0.4) })
         at(t + 0.2, () => sound("hat", 0.3, 1.1))
-        at(t + 0.4, () => { sound("snare", 0.4, 1.1); sound("bass", 0.7, ROOT[root] * (ROOT[root] < 0.7 ? 2 : 1.4983)) })
+        at(t + 0.4, () => { sound("snare", 0.4, 1.1); note([0, 4, 5, 2, 3, 0, 3, 4][i], 0.5) })
         at(t + 0.6, () => { sound("hat", 0.3, 1.1); sound("bass", 0.6, ROOT[root]) })
     })
     at(AT.chord, () => {
@@ -655,21 +678,21 @@ function buildScript() {
 
     // --- 7. 衛星レーザー → 0.4 秒の無音 → 超新星 ---
     at(AT.beam - 0.1, () => {
-        look("beam4", COL.white, 1, 1, [1.5, 34, 1.5])
-        look("beam5", COL.cyan, 1, 1, [3.2, 34, 3.2])
+        look("beam4", COL.white, 1, 1, [2.2, 34, 2.2])
+        look("beam5", COL.cyan, 1, 1, [4.8, 34, 4.8])
     })
     at(AT.beam, () => sound("zapAccent2", 0.7, 2))
     at(AT.merge, () => {                                    // ここから 0.4 秒は音を一切出さない
         look("nova", COL.white, 1, 1.7)
-        tint([0, 0, 0.05, 0.4])
+        tint([0, 0, 0.05, 0.2])
         burst(CENTER, COL.white, 50, 9, 0.6, 0.4)
     })
     at(AT.nova, () => {
-        sound("cannonFire1", 1, 0.6)
-        sound("lowDrum1", 1, 0.5)
-        sound("bass", 1, 0.5)
-        sound("hauntedHorrorImpact", 0.8, 0.7)
-        sound("bigDrumSwish1", 1, 0.6)
+        sound("cannonFire1", 0.55, 0.9)
+        sound("lowDrum1", 0.9, 0.6)
+        low("C", 0.8)
+        sound("hauntedHorrorImpact", 0.4, 0.7)
+        sound("bigDrumSwish1", 0.8, 1)                                      // 0.4 秒後に 2 発目の打音が来る
         look("nova", COL.gold, 1, 2.3)
         look("prism", COL.orange, 1, 1.85)
         ;[1.5, 1.2, 1.9, 1.1].forEach((k, j) => look("orb" + j, null, 1, k))          // オーブは惑星になる
@@ -685,25 +708,22 @@ function buildScript() {
     })
     ;[0.5, 0.28, 0.12, 0].forEach((v, i) => at(AT.nova + 0.1 + i * 0.1, () => tint(v ? [1, 1, 1, v] : null)))
     ;[0.2, 0.4].forEach((d, k) => at(AT.nova + d, () => FIREWORKS.forEach((c, i) => firework(onRing(CENTER, 6 + k * 2, i + k * 0.5, 0.4), c, true))))
-    // ファンファーレ: ソソソ ド / ドミ ソ / ド・ミ・ソ・ド
-    const horn = (t, rates, volume) => at(t, () => rates.forEach((r) => sound("trumpetNote1", volume, r)))
-    horn(26.4, [0.749], 0.8)
-    horn(26.6, [0.749], 0.8)
-    horn(26.8, [0.749], 0.8)
-    horn(27.2, [1, 0.749], 0.8)
-    horn(28.0, [1.26, 1], 0.8)
-    horn(28.4, [1.26, 1], 0.7)
-    horn(28.8, [0.749, 1, 1.26, 1.4983], 0.8)
+    // ファンファーレ: ソソソ / ド (和音) / ソ (和音) → ド (和音)。trumpetFlare は 0.8 秒後に、ちょうどドの和音へ着く
+    for (const t of [26.4, 26.6, 26.8]) at(t, () => horns([7, 19], 0.6))
+    at(27.2, () => { horns([12, 7, 4], 0.55); low("C", 1); chord([7, 9, 11], 0.6) })
+    at(28.0, () => { sound("trumpetFlare", 0.9, 1); low("G", 1); chord([6, 8, 11], 0.6) })
+    at(28.8, () => { horns([12, 16, 19], 0.5); low("C", 1); chord([7, 9, 11, 14], 0.7); crystal(1, 0.7) })
+    ;[7, 9, 11, 14, 11, 9, 7, 9].forEach((n, i) => at(29.0 + i * 0.2, () => note(n, 0.4)))
     for (const t of [26.4, 26.6, 26.8]) at(t, () => sound("snare", 0.45, 1))
-    for (const t of [27.2, 28.0, 28.8]) at(t, () => { sound("bd", 1, 1); sound("bigDrumSwish3", 0.5, 1) })
+    for (const t of [27.2, 28.0, 28.8]) at(t, () => { sound("bd", 1, 1); sound("bigDrumSwish3", 0.35, 1) })
     at(28.8, () => {
         for (const id of players()) {
             const p = call("getPosition", id)
             if (p && dist(p, world(CENTER)) < 130) call("queueMiddleTextUpper", id, "COSMIC MACHINE COMPLETE!", 4000)
         }
         say(null, "COSMIC MACHINE COMPLETE!", "#ffd23c")
-        sound("crowdCheer", 0.6, 1)
     })
+    at(27.6, () => sound("crowdCheer", 0.5, 1))
     for (let i = 0; i < 12; i++) {                          // 銀河のまたたき
         const t = 27.4 + i * 0.4
         at(t, () => {
@@ -711,10 +731,11 @@ function buildScript() {
             if (i % 3 === 0) sound("firecracker" + (1 + (i / 3) % 4), 0.4, 1)
         })
     }
-    for (let i = 0; i < 15; i++) at(30.0 + i * 0.1, () => note(i, 0.3 + 0.03 * i))
+    for (let i = 0; i < 15; i++) at(30.5 + i * 0.1, () => note(i, 0.3 + 0.03 * i))
     at(AT.goal, () => {
         chord([0, 4, 7, 9, 14], 0.8)
-        sound("bass", 1, ROOT.C)
+        crystal(1, 0.6)
+        low("C", 1)
         burst(CENTER, COL.gold, 60, 14, 0.7, 1.4)
         M.mode = "goal"
         S.goalMs = 0
